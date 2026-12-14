@@ -1,0 +1,391 @@
+"""
+Dedicated 5-minute K-line High-Sell / Low-Buy (高抛低吸) RLCD trainer for Laya (`models/laya_t0`).
+Targets:
+  - IM0 (中证1000股指期货主力合约)
+  - 300840 (酷特智能)
+Workflow:
+  1. Incrementally sync & merge 5m OHLCV bars into data/kline_5m/ (baostock 6m for 300840 + Sina latest for IM0/300840)
+  2. Build multi-factor 5m state text + future 20-min (4 bars) true return labels (Bullish=低吸, Neutral=观望, Bearish=高抛)
+  3. Strictly balance the 3 classes & chronologically split 80% train / 20% holdout validation
+  4. Fine-tune on RTX 3060 via Laya RLCD, evaluate Macro-F1 & high-confidence precision vs previous checkpoint
+  5. Promote to models/laya_t0 ONLY if validation Macro-F1 improves without class collapse
+"""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app.analytics.intraday_t0 import analyze_5m_t0_signal, build_5m_state_text  # noqa: E402
+
+KLINE_DIR = ROOT / "data" / "kline_5m"
+DATASETS_DIR = ROOT / "data" / "datasets"
+MODELS_DIR = ROOT / "models"
+BASE_DIR = MODELS_DIR / "laya_base"
+T0_ACTIVE_DIR = MODELS_DIR / "laya_t0"
+T0_CANDIDATE_DIR = MODELS_DIR / "laya_t0_candidate"
+LOCK_FILE = ROOT / "data" / "train_laya_t0.lock"
+
+CHOICES = ["Bullish", "Neutral", "Bearish"]
+INSTRUCTIONS = (
+    "Classify this 5-minute K-line technical state for short-term intraday T+0 trading: "
+    "Bullish means low-buy opportunity, Bearish means high-sell opportunity, Neutral means hold/wait."
+)
+
+SINA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Referer": "https://finance.sina.com.cn/",
+}
+
+
+def _load_csv_bars(path: Path) -> Dict[str, Dict[str, Any]]:
+    bars: Dict[str, Dict[str, Any]] = {}
+    if not path.exists():
+        return bars
+    with path.open("r", encoding="utf-8", newline="") as f:
+        for r in csv.DictReader(f):
+            dt = r["full_time"]
+            bars[dt] = {
+                "full_time": dt,
+                "time": dt[-8:-3] if len(dt) >= 16 else dt[-5:],
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r["volume"]),
+            }
+    return bars
+
+
+def _save_csv_bars(path: Path, bars_map: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ordered = [bars_map[k] for k in sorted(bars_map.keys())]
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["full_time", "open", "high", "low", "close", "volume"])
+        w.writeheader()
+        for b in ordered:
+            w.writerow(
+                {
+                    "full_time": b["full_time"],
+                    "open": b["open"],
+                    "high": b["high"],
+                    "low": b["low"],
+                    "close": b["close"],
+                    "volume": b["volume"],
+                }
+            )
+    return ordered
+
+
+def sync_im0_5m() -> List[Dict[str, Any]]:
+    path = KLINE_DIR / "IM0.csv"
+    bars_map = _load_csv_bars(path)
+    try:
+        with httpx.Client(timeout=10.0, headers=SINA_HEADERS) as c:
+            r = c.get(
+                "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_IM0_5=/InnerFuturesNewService.getFewMinLine",
+                params={"symbol": "IM0", "type": 5},
+            )
+            r.raise_for_status()
+            m = re.search(r"\((\[.*\])\)", r.text, re.S)
+            if m:
+                for row in json.loads(m.group(1)):
+                    dt = str(row["d"])
+                    bars_map[dt] = {
+                        "full_time": dt,
+                        "time": dt[-8:-3],
+                        "open": float(row["o"]),
+                        "high": float(row["h"]),
+                        "low": float(row["l"]),
+                        "close": float(row["c"]),
+                        "volume": float(row["v"]),
+                    }
+    except Exception as exc:
+        print(f"[WARN] IM0 Sina sync failed: {exc}")
+    return _save_csv_bars(path, bars_map)
+
+
+def sync_stock_5m(code: str = "300840", market: str = "sz", months: int = 6) -> List[Dict[str, Any]]:
+    path = KLINE_DIR / f"{code}.csv"
+    bars_map = _load_csv_bars(path)
+
+    # 1. Pull up to 6 months history via baostock if local history < 3000 bars
+    if len(bars_map) < 3000:
+        try:
+            import baostock as bs
+
+            lg = bs.login()
+            if lg.error_code == "0":
+                end_d = date.today().isoformat()
+                start_d = (date.today() - timedelta(days=months * 31)).isoformat()
+                rs = bs.query_history_k_data_plus(
+                    f"{market}.{code}",
+                    "date,time,open,high,low,close,volume",
+                    start_date=start_d,
+                    end_date=end_d,
+                    frequency="5",
+                    adjustflag="2",
+                )
+                while rs.error_code == "0" and rs.next():
+                    row = rs.get_row_data()
+                    if len(row) < 7 or not row[2]:
+                        continue
+                    t_raw = row[1]  # YYYYMMDDHHMMSSsss
+                    dt = f"{t_raw[0:4]}-{t_raw[4:6]}-{t_raw[6:8]} {t_raw[8:10]}:{t_raw[10:12]}:00"
+                    bars_map[dt] = {
+                        "full_time": dt,
+                        "time": f"{t_raw[8:10]}:{t_raw[10:12]}",
+                        "open": float(row[2]),
+                        "high": float(row[3]),
+                        "low": float(row[4]),
+                        "close": float(row[5]),
+                        "volume": float(row[6] or 0) / 100.0,  # shares -> hands
+                    }
+                bs.logout()
+        except Exception as exc:
+            print(f"[WARN] baostock sync for {code} failed: {exc}")
+
+    # 2. Merge latest intraday 1023 bars from Sina
+    try:
+        with httpx.Client(timeout=10.0, headers=SINA_HEADERS) as c:
+            r = c.get(
+                "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_k=/CN_MarketDataService.getKLineData",
+                params={"symbol": f"{market}{code}", "scale": 5, "ma": "no", "datalen": 1023},
+            )
+            r.raise_for_status()
+            m = re.search(r"\((\[.*\])\)", r.text, re.S)
+            if m:
+                for row in json.loads(m.group(1)):
+                    dt = str(row["day"])
+                    if len(dt) == 16:
+                        dt += ":00"
+                    bars_map[dt] = {
+                        "full_time": dt,
+                        "time": dt[-8:-3],
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"]),
+                        "volume": float(row["volume"]) / 100.0,
+                    }
+    except Exception as exc:
+        print(f"[WARN] Sina 5m sync for {code} failed: {exc}")
+
+    return _save_csv_bars(path, bars_map)
+
+
+def build_samples_from_bars(
+    code: str,
+    name: str,
+    bars: List[Dict[str, Any]],
+    horizon_bars: int = 4,
+    ret_threshold_pct: float = 0.45,
+) -> List[Dict[str, Any]]:
+    """Build labeled 5m T+0 samples using future 20-min (4 bars) true return on the same trading day."""
+    samples: List[Dict[str, Any]] = []
+    n = len(bars)
+    for i in range(26, n - horizon_bars):
+        cur = bars[i]
+        fut = bars[i + horizon_bars]
+        # Only label within the same trading day (avoid overnight gap noise)
+        if cur["full_time"][:10] != fut["full_time"][:10]:
+            continue
+        if cur["close"] <= 0:
+            continue
+        window = bars[i - 26 : i + 1]
+        sig = analyze_5m_t0_signal(code, name, window)
+        text = build_5m_state_text(sig)
+
+        ret_pct = (fut["close"] - cur["close"]) / cur["close"] * 100.0
+        if ret_pct >= ret_threshold_pct:
+            label = "Bullish"  # Low-buy zone
+        elif ret_pct <= -ret_threshold_pct:
+            label = "Bearish"  # High-sell zone
+        else:
+            label = "Neutral"
+
+        samples.append(
+            {
+                "full_time": cur["full_time"],
+                "code": code,
+                "text": text,
+                "label": label,
+                "future_ret_pct": round(ret_pct, 3),
+            }
+        )
+    return samples
+
+
+def _balance_samples(samples: List[Dict[str, Any]], max_per_class: int = 450) -> tuple[List[Dict[str, Any]], Dict[str, int]]:
+    buckets: Dict[str, List[Dict[str, Any]]] = {c: [] for c in CHOICES}
+    for s in samples:
+        buckets[s["label"]].append(s)
+    raw_counts = {c: len(v) for c, v in buckets.items()}
+    cap = min(max_per_class, min(raw_counts.values()))
+    balanced: List[Dict[str, Any]] = []
+    for c in CHOICES:
+        # Evenly sample across the timeline to cover multiple market regimes
+        arr = buckets[c]
+        if len(arr) <= cap:
+            balanced.extend(arr)
+        else:
+            step = len(arr) / cap
+            balanced.extend(arr[int(i * step)] for i in range(cap))
+    balanced.sort(key=lambda x: x["full_time"])
+    return balanced, raw_counts
+
+
+def _macro_f1(y_true: List[str], y_pred: List[str]) -> float:
+    f1s = []
+    for cls in CHOICES:
+        tp = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p == cls)
+        fp = sum(1 for t, p in zip(y_true, y_pred) if t != cls and p == cls)
+        fn = sum(1 for t, p in zip(y_true, y_pred) if t == cls and p != cls)
+        if tp == 0:
+            f1s.append(0.0)
+        else:
+            prec = tp / max(1, tp + fp)
+            rec = tp / max(1, tp + fn)
+            f1s.append(2 * prec * rec / max(1e-9, prec + rec))
+    return sum(f1s) / len(CHOICES)
+
+
+def evaluate_model(model_dir: str, val_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    import torch
+    from laya import Agent
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    ag = Agent(model_dir, device=device)
+
+    y_true, y_pred = [], []
+    high_conf_tot = 0
+    high_conf_ok = 0
+    for r in val_rows:
+        raw = ag.decide(
+            r["text"],
+            questions={"label": {"type": "choice", "instructions": INSTRUCTIONS, "criteria": CHOICES}},
+            return_details=True,
+        )
+        answers = getattr(raw, "answers", None)
+        ans_obj = answers.get("label") if isinstance(answers, dict) else None
+        pred = ans_obj.get("choice", "Neutral") if isinstance(ans_obj, dict) else str(ans_obj or "Neutral")
+        conf = float(ans_obj.get("answer_confidence", 0.5)) if isinstance(ans_obj, dict) else 0.5
+        y_true.append(r["label"])
+        y_pred.append(pred)
+        if pred in ("Bullish", "Bearish") and conf >= 0.70:
+            high_conf_tot += 1
+            if pred == r["label"]:
+                high_conf_ok += 1
+
+    acc = sum(1 for t, p in zip(y_true, y_pred) if t == p) / max(1, len(y_true))
+    return {
+        "acc": acc,
+        "macro_f1": _macro_f1(y_true, y_pred),
+        "unique_preds": len(set(y_pred)),
+        "high_conf_tot": high_conf_tot,
+        "high_conf_acc": (high_conf_ok / high_conf_tot) if high_conf_tot else None,
+    }
+
+
+def _run_pipeline() -> None:
+    print("[1/5] 同步 IM0 与 酷特智能(300840) 历史5分钟K线...")
+    im_bars = sync_im0_5m()
+    kt_bars = sync_stock_5m("300840", "sz", months=6)
+    print(f"      IM0 5m: {len(im_bars)} 根 ({im_bars[0]['full_time'][:10] if im_bars else '-'} ~ {im_bars[-1]['full_time'][:10] if im_bars else '-'})")
+    print(f"      300840 酷特智能 5m: {len(kt_bars)} 根 ({kt_bars[0]['full_time'][:10] if kt_bars else '-'} ~ {kt_bars[-1]['full_time'][:10] if kt_bars else '-'})")
+
+    im_samples = build_samples_from_bars("IM0", "中证1000期指主力(IM)", im_bars, horizon_bars=4, ret_threshold_pct=0.25)
+    kt_samples = build_samples_from_bars("300840", "酷特智能", kt_bars, horizon_bars=4, ret_threshold_pct=0.55)
+    all_samples = im_samples + kt_samples
+    balanced, raw_counts = _balance_samples(all_samples, max_per_class=420)
+    print(f"[2/5] 构建5m样本: 原始 {len(all_samples)} 条 {raw_counts} -> 严格三类均衡 {len(balanced)} 条")
+
+    if len(balanced) < 90:
+        print("[SKIP] 均衡后有效样本不足 90 条，跳过本次训练。")
+        return
+
+    # Chronological 80/20 split (most recent 20% strictly held out)
+    split_idx = int(len(balanced) * 0.8)
+    train_rows, val_rows = balanced[:split_idx], balanced[split_idx:]
+
+    DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+    train_csv = DATASETS_DIR / "laya_t0_train.csv"
+    with train_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["text", "label"])
+        w.writeheader()
+        for r in train_rows:
+            w.writerow({"text": r["text"], "label": r["label"]})
+    print(f"[3/5] 切分完成: 训练集 {len(train_rows)} 条 / 留出验证集 {len(val_rows)} 条")
+
+    from laya.train import TrainConfig, finetune
+
+    base_dir = str(T0_ACTIVE_DIR) if T0_ACTIVE_DIR.exists() else str(BASE_DIR)
+    if T0_CANDIDATE_DIR.exists():
+        shutil.rmtree(T0_CANDIDATE_DIR)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f"[4/5] 开始在 RTX 3060 微调 laya_t0 (base={Path(base_dir).name}) ...")
+    cfg = TrainConfig(
+        epochs=3,
+        micro_batch=8,
+        grad_accum=2,
+        encoder_lr=1.5e-5,
+        head_lr=5e-5,
+        option_layout="parallel",
+        instructions=INSTRUCTIONS,
+    )
+    finetune(str(train_csv), base_dir, str(T0_CANDIDATE_DIR), cfg, device="auto")
+
+    print("[5/5] 留出验证集 Macro-F1 PK 评估...")
+    old_m = evaluate_model(base_dir, val_rows)
+    new_m = evaluate_model(str(T0_CANDIDATE_DIR), val_rows)
+    hc_old = f"{old_m['high_conf_acc']*100:.1f}%({old_m['high_conf_tot']})" if old_m["high_conf_acc"] is not None else "--"
+    hc_new = f"{new_m['high_conf_acc']*100:.1f}%({new_m['high_conf_tot']})" if new_m["high_conf_acc"] is not None else "--"
+    print(
+        f"      旧权重: Acc={old_m['acc']*100:.1f}%, Macro-F1={old_m['macro_f1']*100:.1f}%, 类别数={old_m['unique_preds']}, 高置信胜率={hc_old}"
+    )
+    print(
+        f"      新权重: Acc={new_m['acc']*100:.1f}%, Macro-F1={new_m['macro_f1']*100:.1f}%, 类别数={new_m['unique_preds']}, 高置信胜率={hc_new}"
+    )
+
+    if new_m["unique_preds"] >= 2 and new_m["macro_f1"] > old_m["macro_f1"]:
+        if T0_ACTIVE_DIR.exists():
+            shutil.rmtree(T0_ACTIVE_DIR)
+        shutil.move(str(T0_CANDIDATE_DIR), str(T0_ACTIVE_DIR))
+        print("[PROMOTED] 新版 laya_t0 验证集 Macro-F1 更优且无坍缩，已自动晋级为 models/laya_t0！")
+        try:
+            httpx.post("http://127.0.0.1:8790/reload?channel=t0", timeout=10.0)
+            print("[RELOADED] 已通知本地 Laya 服务热重载 t0 通道。")
+        except Exception:
+            pass
+    else:
+        shutil.rmtree(T0_CANDIDATE_DIR, ignore_errors=True)
+        print("[ROLLBACK] 新版 laya_t0 未超过旧版或发生类别坍缩，已自动回滚保留原模型。")
+
+
+def main() -> None:
+    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOCK_FILE.exists() and (time.time() - LOCK_FILE.stat().st_mtime) < 1800:
+        print("[SKIP] 检测到已有 laya_t0 微调任务正在运行，跳过重复触发。")
+        return
+    LOCK_FILE.write_text(f"{os.getpid()} {datetime.now().isoformat()}", encoding="utf-8")
+    try:
+        _run_pipeline()
+    finally:
+        LOCK_FILE.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

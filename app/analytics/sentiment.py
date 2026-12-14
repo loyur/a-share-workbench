@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Dict, List
+
+
+def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, val))
+
+
+def get_trading_session_status() -> Dict[str, str]:
+    now = datetime.now()
+    weekday = now.weekday()
+    hhmm = now.strftime("%H:%M")
+    if weekday >= 5:
+        return {"code": "closed", "label": "周末休市（展示最近交易日数据）"}
+    if "09:15" <= hhmm < "09:30":
+        return {"code": "auction", "label": "集合竞价"}
+    if "09:30" <= hhmm <= "11:30":
+        return {"code": "trading", "label": "早盘交易中"}
+    if "11:30" < hhmm < "13:00":
+        return {"code": "noon", "label": "午间休市"}
+    if "13:00" <= hhmm <= "15:00":
+        return {"code": "trading", "label": "午盘交易中"}
+    return {"code": "closed", "label": "已收盘（展示当日收盘数据）"}
+
+
+def _get_intraday_volume_progress() -> float:
+    """
+    Estimate cumulative share (0.0 - 1.0) of full-day A-share volume elapsed so far,
+    using a realistic U-shaped intraday distribution:
+      09:30-10:00 (30m) -> 23%
+      10:00-11:30 (90m) -> 57%
+      13:00-14:30 (90m) -> 84%
+      14:30-15:00 (30m) -> 100%
+    """
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return 1.0
+    mins = now.hour * 60 + now.minute
+    if mins < 9 * 60 + 30:
+        return 0.0
+    if mins <= 10 * 60:
+        elapsed = max(1, mins - (9 * 60 + 30))
+        return 0.23 * (elapsed / 30.0)
+    if mins <= 11 * 60 + 30:
+        elapsed = mins - 10 * 60
+        return 0.23 + 0.34 * (elapsed / 90.0)
+    if mins < 13 * 60:
+        return 0.57
+    if mins <= 14 * 60 + 30:
+        elapsed = mins - 13 * 60
+        return 0.57 + 0.27 * (elapsed / 90.0)
+    if mins <= 15 * 60:
+        elapsed = mins - (14 * 60 + 30)
+        return 0.84 + 0.16 * (elapsed / 30.0)
+    return 1.0
+
+
+def compute_turnover_forecast(
+    total_turnover: float,
+    today_volume: float,
+    yesterday_volume: float,
+) -> Dict[str, Any]:
+    progress = _get_intraday_volume_progress()
+    if progress <= 0.02 or total_turnover <= 0:
+        return {
+            "projected_turnover": total_turnover,
+            "progress_pct": round(progress * 100, 1),
+            "vs_yesterday_pct": None,
+            "label": "等待开盘放量数据",
+        }
+
+    projected_turnover = total_turnover / progress
+    vs_yest_pct = None
+    if yesterday_volume > 0 and today_volume > 0:
+        projected_vol = today_volume / progress
+        vs_yest_pct = round((projected_vol - yesterday_volume) / yesterday_volume * 100.0, 1)
+
+    if vs_yest_pct is None:
+        label = f"预计全天 {projected_turnover / 1e12:.2f}万亿" if projected_turnover >= 1e12 else f"预计全天 {projected_turnover / 1e8:.0f}亿"
+    elif vs_yest_pct >= 10:
+        label = f"明显放量 +{vs_yest_pct:.1f}%"
+    elif vs_yest_pct > 2:
+        label = f"温和放量 +{vs_yest_pct:.1f}%"
+    elif vs_yest_pct <= -10:
+        label = f"明显缩量 {vs_yest_pct:.1f}%"
+    elif vs_yest_pct < -2:
+        label = f"小幅缩量 {vs_yest_pct:.1f}%"
+    else:
+        label = f"量能持平 ({vs_yest_pct:+.1f}%)"
+
+    return {
+        "projected_turnover": round(projected_turnover, 2),
+        "progress_pct": round(progress * 100, 1),
+        "vs_yesterday_pct": vs_yest_pct,
+        "label": label,
+    }
+
+
+def compute_bull_bear_analysis(
+    indices: List[Dict[str, Any]],
+    breadth: Dict[str, Any],
+    flow_summary: Dict[str, Any],
+    industry_flows: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Quantify intraday A-share bull/bear strength (0-100) from 4 dimensions:
+      1. Index Momentum (25%)
+      2. Market Breadth / Up Ratio (30%)
+      3. Main Capital Net Flow (30%)
+      4. Limit-Up / Sector Consensus (15%)
+    """
+    idx_map = {item["code"]: item for item in indices}
+
+    # 1. Index momentum score (0-100): weighted avg of SH, SZ, ChiNext, CSI1000
+    weighted_pct = (
+        idx_map.get("000001", {}).get("pct", 0.0) * 0.30
+        + idx_map.get("399001", {}).get("pct", 0.0) * 0.25
+        + idx_map.get("399006", {}).get("pct", 0.0) * 0.25
+        + idx_map.get("000852", {}).get("pct", 0.0) * 0.20
+    )
+    # +/- 2.0% maps to 100 / 0
+    index_score = _clamp(50.0 + weighted_pct * 25.0)
+
+    # 2. Breadth score (0-100): smooth slightly on estimated sector breadth to avoid score jumps
+    up_ratio = float(breadth.get("up_ratio", 50.0))
+    if breadth.get("estimated"):
+        breadth_score = _clamp(50.0 + (up_ratio - 50.0) * 0.95)
+    else:
+        breadth_score = _clamp(50.0 + (up_ratio - 50.0) * 1.25)
+
+    # 3. Main capital flow score (0-100): +/- 25B RMB (250亿) maps to +/- 50 points
+    main_net_yi = float(flow_summary.get("main", 0.0)) / 1e8
+    super_net_yi = float(flow_summary.get("super", 0.0)) / 1e8
+    recent_15m_yi = float(flow_summary.get("recent_15m_delta", 0.0)) / 1e8
+    flow_score = _clamp(50.0 + main_net_yi * 0.20 + recent_15m_yi * 0.60)
+
+    # 4. Limit-up / sector consensus score (0-100)
+    limit_up = int(breadth.get("limit_up", 0))
+    limit_down = int(breadth.get("limit_down", 0))
+    if not breadth.get("estimated") and (limit_up + limit_down) > 0:
+        lu_ratio = limit_up / (limit_up + limit_down)
+        consensus_score = _clamp(lu_ratio * 100.0)
+    else:
+        top_in = industry_flows.get("inflow", [])[:5]
+        pos_cnt = sum(1 for s in top_in if float(s.get("pct", 0.0)) > 0)
+        consensus_score = _clamp(30.0 + pos_cnt * 14.0)
+
+    total_score = round(
+        index_score * 0.25
+        + breadth_score * 0.30
+        + flow_score * 0.30
+        + consensus_score * 0.15,
+        1,
+    )
+
+    if total_score >= 70:
+        regime, regime_color, summary = "强势多头", "bull-strong", "增量与广度共振，做多情绪占优，顺势跟踪主线领涨板块"
+    elif total_score >= 57:
+        regime, regime_color, summary = "偏多震荡", "bull", "多方占据主动，结构性行情活跃，关注主力持续净流入方向"
+    elif total_score >= 43:
+        regime, regime_color, summary = "多空拉锯", "neutral", "多空分歧加剧、板块轮动较快，控制仓位避免追高杀跌"
+    elif total_score >= 30:
+        regime, regime_color, summary = "偏空震荡", "bear", "空方占优且主力承压，防御为主，留意放量承接与低吸信号"
+    else:
+        regime, regime_color, summary = "弱势空头", "bear-strong", "普跌与资金流出共振，情绪冰点期，严控风险等待止跌放量"
+
+    # Style radar: Large-cap (CSI 300) vs Small-cap (CSI 1000) & Growth (ChiNext)
+    hs300_pct = idx_map.get("000300", {}).get("pct", 0.0)
+    zz1000_pct = idx_map.get("000852", {}).get("pct", 0.0)
+    cyb_pct = idx_map.get("399006", {}).get("pct", 0.0)
+    style_diff = round(zz1000_pct - hs300_pct, 2)
+    if style_diff > 0.35:
+        style_label = "中小盘 / 题材占优"
+    elif style_diff < -0.35:
+        style_label = "大盘权重 / 蓝筹占优"
+    else:
+        style_label = "大小盘均衡分化"
+
+    # Resonance / divergence signals
+    signals: List[Dict[str, str]] = []
+    sh_pct = idx_map.get("000001", {}).get("pct", 0.0)
+
+    if sh_pct > 0.2 and main_net_yi > 50:
+        signals.append({"type": "bull", "title": "量价资金共振", "detail": f"上证 +{sh_pct:.2f}% 且主力净流入 {main_net_yi:+.1f} 亿，上涨基础较扎实"})
+    elif sh_pct > 0.3 and main_net_yi < -80:
+        signals.append({"type": "warn", "title": "指数背离警示", "detail": f"上证上涨 {sh_pct:+.2f}% 但主力净流出 {abs(main_net_yi):.1f} 亿，谨防拉权重出货"})
+    elif sh_pct < -0.3 and main_net_yi > 30:
+        signals.append({"type": "bull", "title": "逆势吸筹信号", "detail": f"指数回调但主力逆势净流入 {main_net_yi:+.1f} 亿，大资金逢低承接"})
+
+    if recent_15m_yi >= 15:
+        signals.append({"type": "bull", "title": "近15分钟主力急拉", "detail": f"近15分钟两市主力净流入 {recent_15m_yi:+.1f} 亿，短线进攻意愿增强"})
+    elif recent_15m_yi <= -15:
+        signals.append({"type": "bear", "title": "近15分钟主力砸盘", "detail": f"近15分钟两市主力净流出 {abs(recent_15m_yi):.1f} 亿，注意短线回落风险"})
+
+    if up_ratio >= 65:
+        signals.append({"type": "bull", "title": "赚钱效应扩散", "detail": f"上涨占比达 {up_ratio:.1f}%，市场普涨格局清晰"})
+    elif up_ratio <= 35:
+        signals.append({"type": "bear", "title": "亏钱效应蔓延", "detail": f"上涨占比仅 {up_ratio:.1f}%，多数个股承压"})
+
+    top_in = industry_flows.get("inflow", [])
+    top_out = industry_flows.get("outflow", [])
+    if top_in:
+        leaders = "、".join(s["name"] for s in top_in[:3])
+        signals.append({"type": "info", "title": "主力进攻主线", "detail": f"资金净流入居前：{leaders}"})
+    if top_out:
+        laggards = "、".join(s["name"] for s in top_out[:3])
+        signals.append({"type": "info", "title": "主力撤离方向", "detail": f"资金净流出居前：{laggards}"})
+
+    return {
+        "score": total_score,
+        "regime": regime,
+        "regime_color": regime_color,
+        "summary": summary,
+        "dimensions": [
+            {"name": "指数动能", "score": round(index_score, 1), "weight": "25%"},
+            {"name": "市场广度", "score": round(breadth_score, 1), "weight": "30%"},
+            {"name": "主力资金", "score": round(flow_score, 1), "weight": "30%"},
+            {"name": "题材情绪", "score": round(consensus_score, 1), "weight": "15%"},
+        ],
+        "style": {
+            "label": style_label,
+            "hs300_pct": round(hs300_pct, 2),
+            "zz1000_pct": round(zz1000_pct, 2),
+            "cyb_pct": round(cyb_pct, 2),
+            "spread_small_vs_large": style_diff,
+        },
+        "super_vs_main_yi": {
+            "main": round(main_net_yi, 2),
+            "super": round(super_net_yi, 2),
+            "recent_15m": round(recent_15m_yi, 2),
+        },
+        "signals": signals[:6],
+    }
