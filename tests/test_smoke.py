@@ -56,6 +56,32 @@ class SmokeTests(unittest.TestCase):
         mgr = DualChannelManager(cooldown_seconds=30, fail_threshold=2)
         self.assertIsNotNone(mgr)
 
+    def test_train_scripts_cli_args_colab_compatible(self) -> None:
+        from scripts.train_laya import parse_args as parse_laya_args
+        from scripts.train_laya_t0 import parse_args as parse_t0_args
+
+        a1 = parse_laya_args(["--data-dir", "/tmp/d", "--models-dir", "/tmp/m", "--micro-batch", "16", "--no-lock"])
+        self.assertEqual(str(a1.data_dir).replace("\\", "/"), "/tmp/d")
+        self.assertEqual(str(a1.models_dir).replace("\\", "/"), "/tmp/m")
+        self.assertEqual(a1.micro_batch, 16)
+        self.assertTrue(a1.no_lock)
+
+        a2 = parse_t0_args(
+            [
+                "--data-dir",
+                "/tmp/d",
+                "--models-dir",
+                "/tmp/m",
+                "--skip-sync",
+                "--no-reload",
+                "--epochs",
+                "5",
+            ]
+        )
+        self.assertTrue(a2.skip_sync)
+        self.assertTrue(a2.no_reload)
+        self.assertEqual(a2.epochs, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ Workflow:
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import os
@@ -30,13 +31,14 @@ sys.path.insert(0, str(ROOT))
 
 from app.analytics.intraday_t0 import analyze_5m_t0_signal, build_5m_state_text  # noqa: E402
 
-KLINE_DIR = ROOT / "data" / "kline_5m"
-DATASETS_DIR = ROOT / "data" / "datasets"
+DATA_DIR = ROOT / "data"
+KLINE_DIR = DATA_DIR / "kline_5m"
+DATASETS_DIR = DATA_DIR / "datasets"
 MODELS_DIR = ROOT / "models"
 BASE_DIR = MODELS_DIR / "laya_base"
 T0_ACTIVE_DIR = MODELS_DIR / "laya_t0"
 T0_CANDIDATE_DIR = MODELS_DIR / "laya_t0_candidate"
-LOCK_FILE = ROOT / "data" / "train_laya_t0.lock"
+LOCK_FILE = DATA_DIR / "train_laya_t0.lock"
 
 CHOICES = ["Bullish", "Neutral", "Bearish"]
 INSTRUCTIONS = (
@@ -89,9 +91,11 @@ def _save_csv_bars(path: Path, bars_map: Dict[str, Dict[str, Any]]) -> List[Dict
     return ordered
 
 
-def sync_im0_5m() -> List[Dict[str, Any]]:
-    path = KLINE_DIR / "IM0.csv"
+def sync_im0_5m(kline_dir: Path = KLINE_DIR, skip_sync: bool = False) -> List[Dict[str, Any]]:
+    path = kline_dir / "IM0.csv"
     bars_map = _load_csv_bars(path)
+    if skip_sync:
+        return [bars_map[k] for k in sorted(bars_map.keys())]
     try:
         with httpx.Client(timeout=10.0, headers=SINA_HEADERS) as c:
             r = c.get(
@@ -117,9 +121,17 @@ def sync_im0_5m() -> List[Dict[str, Any]]:
     return _save_csv_bars(path, bars_map)
 
 
-def sync_stock_5m(code: str = "300840", market: str = "sz", months: int = 6) -> List[Dict[str, Any]]:
-    path = KLINE_DIR / f"{code}.csv"
+def sync_stock_5m(
+    code: str = "300840",
+    market: str = "sz",
+    months: int = 6,
+    kline_dir: Path = KLINE_DIR,
+    skip_sync: bool = False,
+) -> List[Dict[str, Any]]:
+    path = kline_dir / f"{code}.csv"
     bars_map = _load_csv_bars(path)
+    if skip_sync:
+        return [bars_map[k] for k in sorted(bars_map.keys())]
 
     # 1. Pull up to 6 months history via baostock if local history < 3000 bars
     if len(bars_map) < 3000:
@@ -299,17 +311,51 @@ def evaluate_model(model_dir: str, val_rows: List[Dict[str, Any]]) -> Dict[str, 
     }
 
 
-def _run_pipeline() -> None:
-    print("[1/5] 同步 IM0 与 酷特智能(300840) 历史5分钟K线...")
-    im_bars = sync_im0_5m()
-    kt_bars = sync_stock_5m("300840", "sz", months=6)
+def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="5-minute K-line T+0 RLCD fine-tuning for Laya (local RTX 3060 & Google Colab GPU compatible)."
+    )
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Directory containing kline_5m/ & datasets/")
+    parser.add_argument("--models-dir", type=Path, default=MODELS_DIR, help="Directory containing laya_base / laya_t0")
+    parser.add_argument("--skip-sync", action="store_true", help="Skip online Sina/baostock sync and train from local/Drive CSVs")
+    parser.add_argument("--epochs", type=int, default=3, help="Fine-tuning epochs (default: 3)")
+    parser.add_argument("--micro-batch", type=int, default=8, help="Micro batch size (default: 8; Colab L4/A100 can use 16-32)")
+    parser.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps (default: 2)")
+    parser.add_argument("--encoder-lr", type=float, default=1.5e-5, help="Encoder learning rate (default: 1.5e-5)")
+    parser.add_argument("--head-lr", type=float, default=5e-5, help="Decision head learning rate (default: 5e-5)")
+    parser.add_argument("--max-per-class", type=int, default=420, help="Max balanced samples per class (default: 420)")
+    parser.add_argument("--horizon-bars", type=int, default=4, help="Future bars horizon for labeling (default: 4 = 20 min)")
+    parser.add_argument("--im-threshold", type=float, default=0.25, help="Return threshold pct for IM0 (default: 0.25)")
+    parser.add_argument("--stock-threshold", type=float, default=0.55, help="Return threshold pct for 300840 (default: 0.55)")
+    parser.add_argument("--no-reload", action="store_true", help="Do not call local 127.0.0.1:8790/reload after promotion")
+    parser.add_argument("--no-lock", action="store_true", help="Skip lock file check (useful in isolated cloud runs)")
+    return parser.parse_args(argv)
+
+
+def _run_pipeline(args: argparse.Namespace) -> None:
+    data_dir = args.data_dir.resolve()
+    models_dir = args.models_dir.resolve()
+    kline_dir = data_dir / "kline_5m"
+    datasets_dir = data_dir / "datasets"
+    base_dir_path = models_dir / "laya_base"
+    t0_active_dir = models_dir / "laya_t0"
+    t0_candidate_dir = models_dir / "laya_t0_candidate"
+
+    mode_label = "离线读取已有" if args.skip_sync else "同步"
+    print(f"[1/5] {mode_label} IM0 与 酷特智能(300840) 历史5分钟K线 (dir={kline_dir})...")
+    im_bars = sync_im0_5m(kline_dir=kline_dir, skip_sync=args.skip_sync)
+    kt_bars = sync_stock_5m("300840", "sz", months=6, kline_dir=kline_dir, skip_sync=args.skip_sync)
     print(f"      IM0 5m: {len(im_bars)} 根 ({im_bars[0]['full_time'][:10] if im_bars else '-'} ~ {im_bars[-1]['full_time'][:10] if im_bars else '-'})")
     print(f"      300840 酷特智能 5m: {len(kt_bars)} 根 ({kt_bars[0]['full_time'][:10] if kt_bars else '-'} ~ {kt_bars[-1]['full_time'][:10] if kt_bars else '-'})")
 
-    im_samples = build_samples_from_bars("IM0", "中证1000期指主力(IM)", im_bars, horizon_bars=4, ret_threshold_pct=0.25)
-    kt_samples = build_samples_from_bars("300840", "酷特智能", kt_bars, horizon_bars=4, ret_threshold_pct=0.55)
+    im_samples = build_samples_from_bars(
+        "IM0", "中证1000期指主力(IM)", im_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.im_threshold
+    )
+    kt_samples = build_samples_from_bars(
+        "300840", "酷特智能", kt_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.stock_threshold
+    )
     all_samples = im_samples + kt_samples
-    balanced, raw_counts = _balance_samples(all_samples, max_per_class=420)
+    balanced, raw_counts = _balance_samples(all_samples, max_per_class=args.max_per_class)
     print(f"[2/5] 构建5m样本: 原始 {len(all_samples)} 条 {raw_counts} -> 严格三类均衡 {len(balanced)} 条")
 
     if len(balanced) < 90:
@@ -320,8 +366,8 @@ def _run_pipeline() -> None:
     split_idx = int(len(balanced) * 0.8)
     train_rows, val_rows = balanced[:split_idx], balanced[split_idx:]
 
-    DATASETS_DIR.mkdir(parents=True, exist_ok=True)
-    train_csv = DATASETS_DIR / "laya_t0_train.csv"
+    datasets_dir.mkdir(parents=True, exist_ok=True)
+    train_csv = datasets_dir / "laya_t0_train.csv"
     with train_csv.open("w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["text", "label"])
         w.writeheader()
@@ -329,28 +375,35 @@ def _run_pipeline() -> None:
             w.writerow({"text": r["text"], "label": r["label"]})
     print(f"[3/5] 切分完成: 训练集 {len(train_rows)} 条 / 留出验证集 {len(val_rows)} 条")
 
-    from laya.train import TrainConfig, finetune
+    from laya.train import TrainConfig, finetune, resolve_checkpoint_dir
 
-    base_dir = str(T0_ACTIVE_DIR) if T0_ACTIVE_DIR.exists() else str(BASE_DIR)
-    if T0_CANDIDATE_DIR.exists():
-        shutil.rmtree(T0_CANDIDATE_DIR)
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    base_dir = (
+        str(t0_active_dir)
+        if t0_active_dir.exists()
+        else (str(base_dir_path) if base_dir_path.exists() else resolve_checkpoint_dir("multilingual"))
+    )
+    if t0_candidate_dir.exists():
+        shutil.rmtree(t0_candidate_dir)
+    models_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[4/5] 开始在 RTX 3060 微调 laya_t0 (base={Path(base_dir).name}) ...")
+    print(
+        f"[4/5] 开始微调 laya_t0 (base={Path(base_dir).name}, epochs={args.epochs}, "
+        f"micro_batch={args.micro_batch}, grad_accum={args.grad_accum}) ..."
+    )
     cfg = TrainConfig(
-        epochs=3,
-        micro_batch=8,
-        grad_accum=2,
-        encoder_lr=1.5e-5,
-        head_lr=5e-5,
+        epochs=args.epochs,
+        micro_batch=args.micro_batch,
+        grad_accum=args.grad_accum,
+        encoder_lr=args.encoder_lr,
+        head_lr=args.head_lr,
         option_layout="parallel",
         instructions=INSTRUCTIONS,
     )
-    finetune(str(train_csv), base_dir, str(T0_CANDIDATE_DIR), cfg, device="auto")
+    finetune(str(train_csv), base_dir, str(t0_candidate_dir), cfg, device="auto")
 
     print("[5/5] 留出验证集 Macro-F1 PK 评估...")
     old_m = evaluate_model(base_dir, val_rows)
-    new_m = evaluate_model(str(T0_CANDIDATE_DIR), val_rows)
+    new_m = evaluate_model(str(t0_candidate_dir), val_rows)
     hc_old = f"{old_m['high_conf_acc']*100:.1f}%({old_m['high_conf_tot']})" if old_m["high_conf_acc"] is not None else "--"
     hc_new = f"{new_m['high_conf_acc']*100:.1f}%({new_m['high_conf_tot']})" if new_m["high_conf_acc"] is not None else "--"
     print(
@@ -361,30 +414,37 @@ def _run_pipeline() -> None:
     )
 
     if new_m["unique_preds"] >= 2 and new_m["macro_f1"] > old_m["macro_f1"]:
-        if T0_ACTIVE_DIR.exists():
-            shutil.rmtree(T0_ACTIVE_DIR)
-        shutil.move(str(T0_CANDIDATE_DIR), str(T0_ACTIVE_DIR))
-        print("[PROMOTED] 新版 laya_t0 验证集 Macro-F1 更优且无坍缩，已自动晋级为 models/laya_t0！")
-        try:
-            httpx.post("http://127.0.0.1:8790/reload?channel=t0", timeout=10.0)
-            print("[RELOADED] 已通知本地 Laya 服务热重载 t0 通道。")
-        except Exception:
-            pass
+        if t0_active_dir.exists():
+            shutil.rmtree(t0_active_dir)
+        shutil.move(str(t0_candidate_dir), str(t0_active_dir))
+        print(f"[PROMOTED] 新版 laya_t0 验证集 Macro-F1 更优且无坍缩，已自动晋级为 {t0_active_dir}！")
+        if not args.no_reload:
+            try:
+                httpx.post("http://127.0.0.1:8790/reload?channel=t0", timeout=10.0)
+                print("[RELOADED] 已通知本地 Laya 服务热重载 t0 通道。")
+            except Exception:
+                pass
     else:
-        shutil.rmtree(T0_CANDIDATE_DIR, ignore_errors=True)
+        shutil.rmtree(t0_candidate_dir, ignore_errors=True)
         print("[ROLLBACK] 新版 laya_t0 未超过旧版或发生类别坍缩，已自动回滚保留原模型。")
 
 
-def main() -> None:
-    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if LOCK_FILE.exists() and (time.time() - LOCK_FILE.stat().st_mtime) < 1800:
+def main(argv: List[str] | None = None) -> None:
+    args = parse_args(argv)
+    if args.no_lock:
+        _run_pipeline(args)
+        return
+
+    lock_file = args.data_dir / "train_laya_t0.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    if lock_file.exists() and (time.time() - lock_file.stat().st_mtime) < 1800:
         print("[SKIP] 检测到已有 laya_t0 微调任务正在运行，跳过重复触发。")
         return
-    LOCK_FILE.write_text(f"{os.getpid()} {datetime.now().isoformat()}", encoding="utf-8")
+    lock_file.write_text(f"{os.getpid()} {datetime.now().isoformat()}", encoding="utf-8")
     try:
-        _run_pipeline()
+        _run_pipeline(args)
     finally:
-        LOCK_FILE.unlink(missing_ok=True)
+        lock_file.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

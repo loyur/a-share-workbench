@@ -351,7 +351,7 @@ class TrainingStore:
             "min_train_samples": 50,
         }
 
-    def export_laya_jsonl(self) -> Dict[str, Any]:
+    def export_laya_jsonl(self, output_path: Path | None = None) -> Dict[str, Any]:
         """Export labeled samples in Laya `laya-train` format (aligned with multilingual English decision head)."""
         label_map = {"bull": "Bullish", "neutral": "Neutral", "bear": "Bearish"}
         records: List[Dict[str, Any]] = []
@@ -395,7 +395,8 @@ class TrainingStore:
                     }
                 )
 
-        out_file = DATASET_DIR / "laya_train.jsonl"
+        out_file = Path(output_path) if output_path is not None else (DATASET_DIR / "laya_train.jsonl")
+        out_file.parent.mkdir(parents=True, exist_ok=True)
         with out_file.open("w", encoding="utf-8") as f:
             for rec in records:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
