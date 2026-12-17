@@ -657,6 +657,7 @@ async def scan_5m_t0_signals(
 
     return {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
+        "ai_status": ai_engine.get_status(),
         "laya_status": laya_client.get_status(),
         "learning_stats": training_store.get_stats(),
         "im": im_sig,

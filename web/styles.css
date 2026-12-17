@@ -397,6 +397,61 @@ tr:last-child td { border-bottom: none; }
 .search-item { padding: 10px 12px; border-radius: 9px; background: var(--surface-alt); border: 1px solid var(--border); cursor: pointer; }
 .search-item:hover { border-color: var(--accent); }
 
+.wl-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.clickable-pill { cursor: pointer; }
+.clickable-pill:hover { border-color: var(--accent); color: var(--accent); }
+
+.badge-signal-bull { background: var(--up-bg); color: var(--up); border: 1px solid var(--up-border); }
+.badge-signal-neutral { background: var(--accent-bg); color: var(--accent); border: 1px solid rgba(59,130,246,0.35); }
+.badge-signal-warn { background: var(--gold-bg); color: var(--gold); border: 1px solid rgba(251,191,36,0.4); }
+
+.wl-levels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: 7px;
+  padding: 5px 9px;
+  font-variant-numeric: tabular-nums;
+}
+.wl-ai-sections { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
+.wl-ai-block { line-height: 1.5; }
+.wl-ai-risk { font-size: 12px; color: var(--up); background: var(--up-bg); border: 1px solid var(--up-border); border-radius: 7px; padding: 5px 9px; }
+.wl-ai-meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); padding-top: 2px; }
+.ai-cfg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 640px) { .ai-cfg-grid { grid-template-columns: 1fr; } }
+
+.sync-missing-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--accent-bg);
+  border: 1px solid rgba(59, 130, 246, 0.38);
+}
+.sync-missing-info { display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.modal-sep { border: none; border-top: 1px solid var(--border); margin: 2px 0; }
+.integrity-actions { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+
+.auto-sync-bar {
+  max-width: 1240px;
+  margin: 0 auto 12px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--accent-bg);
+  border: 1px solid rgba(59, 130, 246, 0.42);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+}
+
 .toast {
   position: fixed;
   bottom: 22px;

@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+A股全天候工作台 - 统一云端/本地 LLM 全市场复盘模块
+一次调用生成完整的 data/YYYY-MM-DD_analysis.json（含大盘定调、要闻归纳、指数预判、
+核心主线、5只分层潜力股、自选股专项点评及次日事件前瞻），并自动刷新离线报告。
+支持 CLI 与 API 调用，无可用 LLM 时平滑降级内置全市场量化规则引擎。
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from common import BASE_DIR, DATA_DIR, FileRunLock, has_full_market_analysis
+import watchlist_ai
+
+CORE_INDEX_NAMES = (
+    "上证指数",
+    "沪深300",
+    "创业板指",
+    "科创50",
+    "中证1000",
+    "中证全指(全A)",
+)
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _find_prev_analysis(date_iso: str) -> dict[str, Any] | None:
+    """查找最近一个 < date_iso 的全市场分析摘要，供前日预判复盘使用"""
+    if not DATA_DIR.exists():
+        return None
+    files = sorted(DATA_DIR.glob("????-??-??_analysis.json"), reverse=True)
+    for p in files:
+        d = p.stem.replace("_analysis", "")
+        if d >= date_iso:
+            continue
+        obj = _read_json_safe(p)
+        if has_full_market_analysis(obj):
+            return {
+                "date": d,
+                "market_headline": obj.get("market_headline", ""),
+                "sentiment_phase": obj.get("sentiment_phase", ""),
+                "index_forecasts": [
+                    {"name": x.get("name"), "stance": x.get("stance"), "comment": str(x.get("comment") or "")[:90]}
+                    for x in (obj.get("index_forecasts") or [])[:6]
+                    if isinstance(x, dict)
+                ],
+                "tomorrow_events": (obj.get("tomorrow_events") or [])[:3],
+            }
+    return None
+
+
+def _fetch_today_flash_news(date_iso: str, limit: int = 15) -> list[str]:
+    """仅当目标日期距今 <= 1 天时，静默拉取新浪 7x24 财经快讯摘要作为真实新闻上下文"""
+    try:
+        target_dt = datetime.datetime.strptime(date_iso, "%Y-%m-%d").date()
+        if abs((datetime.date.today() - target_dt).days) > 1:
+            return []
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://finance.sina.com.cn/",
+        }
+        with httpx.Client(headers=headers, timeout=3.0) as client:
+            resp = client.get(
+                "https://zhibo.sina.com.cn/api/zhibo/feed",
+                params={"page": 1, "page_size": 40, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
+            )
+            if resp.status_code != 200:
+                return []
+            feed = ((resp.json().get("result") or {}).get("data") or {}).get("feed") or {}
+            rows = feed.get("list") or []
+        out: list[str] = []
+        for r in rows:
+            ctime = str(r.get("create_time") or "")
+            if date_iso not in ctime:
+                continue
+            txt = re.sub(r"<[^>]+>", "", str(r.get("rich_text") or "")).strip()
+            txt = re.sub(r"\s+", " ", txt)
+            if len(txt) < 12:
+                continue
+            out.append(f"[{ctime[-8:]}] {txt[:130]}")
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
+def _compact_stock_cand(s: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": s.get("name"),
+        "symbol": s.get("symbol"),
+        "ts_code": s.get("ts_code"),
+        "industry": s.get("industry"),
+        "tag": s.get("tag"),
+        "close": s.get("close"),
+        "pct_chg": s.get("pct_chg"),
+        "amount_yi": s.get("amount_yi"),
+        "total_mv_yi": s.get("total_mv_yi"),
+        "pe_ttm": s.get("pe_ttm"),
+        "turnover_rate": s.get("turnover_rate"),
+    }
+
+
+def _build_full_review_prompts(
+    date_iso: str,
+    data_obj: dict[str, Any],
+    prev_ana: dict[str, Any] | None,
+    flash_news: list[str],
+) -> tuple[str, str]:
+    mb = data_obj.get("market_breadth") or {}
+    sent = data_obj.get("sentiment") or {}
+    dq = data_obj.get("data_quality") or {}
+    heatmap_themes = [
+        {
+            "name": t.get("name"),
+            "hits_10d": t.get("hits_10d"),
+            "cum_10d_pct": t.get("cum_10d_pct"),
+            "today_pct": t.get("today_pct"),
+        }
+        for t in ((data_obj.get("theme_heatmap_10d") or {}).get("themes") or [])[:8]
+    ]
+    indices_compact = [
+        {
+            "name": idx.get("name"),
+            "close": idx.get("close"),
+            "pct_chg": idx.get("pct_chg"),
+            "amount_yi": idx.get("amount_yi"),
+            "amount_chg_pct": idx.get("amount_chg_pct"),
+            "pct_5d": idx.get("pct_5d"),
+            "mtd_pct": idx.get("mtd_pct"),
+            "ma5": idx.get("ma5"),
+            "ma10": idx.get("ma10"),
+            "ma20": idx.get("ma20"),
+        }
+        for idx in (data_obj.get("indices") or [])
+    ]
+    wl_matched = [w for w in (data_obj.get("watchlist") or []) if w.get("matched") and w.get("close") is not None]
+
+    context_payload = {
+        "trade_date_iso": date_iso,
+        "month_trading_days": data_obj.get("month_trading_days"),
+        "data_quality_warnings": dq.get("warnings") or [],
+        "market_breadth": {
+            "total_amount_yi": mb.get("total_amount_yi"),
+            "amount_diff_yi": mb.get("amount_diff_yi"),
+            "up_count": mb.get("up_count"),
+            "down_count": mb.get("down_count"),
+            "flat_count": mb.get("flat_count"),
+            "median_pct_chg": mb.get("median_pct_chg"),
+        },
+        "sentiment": {
+            "limit_up_count": sent.get("limit_up_count"),
+            "limit_down_count": sent.get("limit_down_count"),
+            "broken_limit_count": sent.get("broken_limit_count"),
+            "seal_rate_pct": sent.get("seal_rate_pct"),
+            "max_board_height": sent.get("max_board_height"),
+            "prev_limit_up_count": sent.get("prev_limit_up_count"),
+            "prev_lu_avg_premium_pct": sent.get("prev_lu_avg_premium_pct"),
+            "promotion_count": sent.get("promotion_count"),
+            "promotion_rate_pct": sent.get("promotion_rate_pct"),
+            "high_board_stocks": (sent.get("high_board_stocks") or [])[:8],
+        },
+        "indices": indices_compact,
+        "industries_top5": (data_obj.get("industries_top5") or [])[:5],
+        "industries_bottom5": (data_obj.get("industries_bottom5") or [])[:5],
+        "concepts_top10": (data_obj.get("concepts_top10") or [])[:10],
+        "concepts_bottom5": (data_obj.get("concepts_bottom5") or [])[:5],
+        "concepts_mtd_top10": (data_obj.get("concepts_mtd_top15") or [])[:10],
+        "moneyflow_top5": (data_obj.get("moneyflow_top5") or [])[:5],
+        "moneyflow_bottom5": (data_obj.get("moneyflow_bottom5") or [])[:5],
+        "theme_heatmap_top8": heatmap_themes,
+        "emotion_candidates": [_compact_stock_cand(x) for x in (data_obj.get("emotion_candidates") or [])[:8]],
+        "trend_candidates": [_compact_stock_cand(x) for x in (data_obj.get("trend_candidates") or [])[:8]],
+        "watchlist": wl_matched,
+        "picks_backtest": (data_obj.get("picks_backtest") or [])[:3],
+        "prev_analysis": prev_ana,
+        "today_flash_news": flash_news,
+    }
+
+    system_prompt = (
+        "你是一位资深 A 股投研复盘总监。请根据提供的精确量化行情数据，生成当日完整复盘结构化 JSON（全程使用简体中文）。\n"
+        "铁律：\n"
+        "1. 严禁编造或篡改任何行情数字、市值、PE、资金流或未在输入中出现的政策文件/公告。\n"
+        "2. 若 `today_flash_news` 为空，`major_news` 必须聚焦于当日真实盘面结构异动、领涨领跌板块、主力资金净流向与高标梯队的客观归纳，绝不虚构消息。\n"
+        "3. `potential_stocks` 必须选 5 只（2 只短线情绪 + 3 只机构趋势中军），且必须从 `emotion_candidates` 与 `trend_candidates` 中挑选并准确填写 `symbol`。\n"
+        "4. `index_forecasts` 必须覆盖全部 6 大核心指数：上证指数、沪深300、创业板指、科创50、中证1000、中证全指(全A)。\n"
+        "5. `watchlist_comments` 必须逐只覆盖 `watchlist` 中的全部已匹配股票（若 `watchlist` 为空则输出空数组 `[]`）；`action_signal` 只能选：偏强持有、持有观察、逢高减仓、低吸试错、警戒防守、观望等待；`support_level`/`resistance_level` 必须为数字。\n"
+        "6. 若 `data_quality_warnings` 非空，须在 `market_headline` 或 `major_news` 中如实提示。\n\n"
+        "严格输出合法 JSON，顶层键如下：\n"
+        "{\n"
+        '  "market_headline": "一句话市场核心定调（30-55字）",\n'
+        '  "sentiment_phase": "4-12字情绪周期阶段（如：缩量轮动 · 抱团分化）",\n'
+        '  "prev_prediction_review": "结合 prev_analysis 复盘前日预判兑现度（60-120字；若无 prev_analysis 则简述当日市场承接与切换特征）",\n'
+        '  "major_news": [{"category": "板块催化/资金风向/盘面异动/宏观快讯", "impact": "强利好/偏利好/重点关注/分化警惕/偏利空警示", "title": "...", "summary": "...", "market_impact": "..."}],\n'
+        '  "index_forecasts": [{"name": "上证指数", "stance": "2-6字定调", "comment": "含关键点位与均线预判（50-90字）"}],\n'
+        '  "monthly_top3_themes": [{"name": "...", "tag": "...", "logic": "...", "strategy": "..."}],\n'
+        '  "potential_stocks": [{"name": "...", "symbol": "6位代码", "tier": "短线情绪.../机构趋势中军", "logic": "...", "risk": "..."}],\n'
+        '  "watchlist_comments": [{"symbol": "6位代码", "name": "...", "action_signal": "...", "status_tag": "...", "support_level": 0.0, "resistance_level": 0.0, "technical_view": "...", "capital_view": "...", "comment": "...", "suggestion": "...", "risk_points": "..."}],\n'
+        '  "tomorrow_events": ["次日重点观察维度或关键事件（3-5条）"]\n'
+        "}"
+    )
+    user_prompt = f"请为 {date_iso} 生成完整复盘 JSON，精确数据如下：\n{json.dumps(context_payload, ensure_ascii=False)}"
+    return system_prompt, user_prompt
+
+
+def _generate_rule_full_analysis(date_iso: str, data_obj: dict[str, Any], now_str: str) -> dict[str, Any]:
+    """内置全市场量化规则兜底引擎：在无可用 LLM 时生成完整且数值精确的复盘结构"""
+    mb = data_obj.get("market_breadth") or {}
+    sent = data_obj.get("sentiment") or {}
+    indices = data_obj.get("indices") or []
+    concepts_top = data_obj.get("concepts_top10") or []
+    concepts_bot = data_obj.get("concepts_bottom5") or []
+    mf_top = data_obj.get("moneyflow_top5") or []
+    mf_bot = data_obj.get("moneyflow_bottom5") or []
+    mtd_top = data_obj.get("concepts_mtd_top15") or []
+
+    amt = mb.get("total_amount_yi") or 0
+    diff = mb.get("amount_diff_yi")
+    med = mb.get("median_pct_chg")
+    up_cnt = mb.get("up_count") or 0
+    down_cnt = mb.get("down_count") or 0
+    seal = sent.get("seal_rate_pct") or 0
+    max_h = sent.get("max_board_height") or 0
+
+    diff_txt = f"放量 {diff:+.0f} 亿" if (diff is not None and diff >= 0) else (f"缩量 {diff:.0f} 亿" if diff is not None else "平量")
+    lead_theme = concepts_top[0]["name"] if concepts_top else "主线轮动"
+    headline = f"全A成交 {amt:.0f} 亿（{diff_txt}），中位数 {med if med is not None else '-'}%（{up_cnt}涨/{down_cnt}跌），{lead_theme}领涨"
+    phase = "放量普涨" if (med or 0) > 1.0 else ("冰点分化" if (med or 0) < -1.0 else "存量轮动 · 结构分化")
+
+    major_news = []
+    if mf_top:
+        names = "、".join(f"{x.get('name')}({x.get('net_amount_yi')}亿)" for x in mf_top[:3])
+        major_news.append({
+            "category": "资金风向",
+            "impact": "偏利好",
+            "title": f"主力资金净流入聚焦 {mf_top[0].get('name')}",
+            "summary": f"今日概念主力净流入前三为：{names}，资金向高景气主线集中。",
+            "market_impact": "关注领涨方向持续性与次日早盘资金承接力度。",
+        })
+    if concepts_top:
+        names = "、".join(f"{x.get('name')}({x.get('pct_change')}%)" for x in concepts_top[:3])
+        major_news.append({
+            "category": "板块催化",
+            "impact": "重点关注",
+            "title": f"今日领涨概念：{concepts_top[0].get('name')}领跑",
+            "summary": f"涨幅居前概念包括 {names}，高标最高 {max_h} 板，封板率 {seal:.1f}%。",
+            "market_impact": "短线围绕前排核心与主线容量中军观察，回避后排无量跟风。",
+        })
+    if concepts_bot or mf_bot:
+        bot_names = "、".join(f"{x.get('name')}({x.get('pct_change')}%)" for x in concepts_bot[:3])
+        major_news.append({
+            "category": "分化警惕",
+            "impact": "分化警惕",
+            "title": "领跌与资金兑现方向回撤居前",
+            "summary": f"今日调整居前概念：{bot_names or '-'}；主力净流出前排：{mf_bot[0].get('name') if mf_bot else '-'}。",
+            "market_impact": "切忌逆势抄底退潮方向，控制回撤为主。",
+        })
+    if (data_obj.get("data_quality") or {}).get("warnings"):
+        major_news.append({
+            "category": "数据提示",
+            "impact": "重点关注",
+            "title": "部分数据接口存在降级告警",
+            "summary": "；".join((data_obj.get("data_quality") or {}).get("warnings") or []),
+            "market_impact": "相关衍生指标请结合原始行情交叉核对。",
+        })
+
+    idx_map = {str(x.get("name")): x for x in indices}
+    index_forecasts = []
+    for nm in CORE_INDEX_NAMES:
+        x = idx_map.get(nm) or {}
+        close = x.get("close")
+        pct = x.get("pct_chg")
+        ma5 = x.get("ma5")
+        ma20 = x.get("ma20")
+        if close is not None and ma20 is not None:
+            stance = "多头偏强" if close >= ma20 and (pct or 0) >= 0 else ("回踩整固" if close >= ma20 else "偏弱筑底")
+            cmt = f"收报 {close} 点（{pct:+.2f}%），MA5={ma5} / MA20={ma20}，短期围绕 MA20 观察量价支撑与突破情况。"
+        else:
+            stance = "震荡观察"
+            cmt = "暂无完整指数均线数据，继续跟踪量能变化。"
+        index_forecasts.append({"name": nm, "stance": stance, "comment": cmt})
+
+    monthly_top3_themes = []
+    for i, t in enumerate((mtd_top or concepts_top)[:3], 1):
+        monthly_top3_themes.append({
+            "name": t.get("name") or f"主线{i}",
+            "tag": f"本月累计 {t.get('cum_pct', t.get('pct_change', '-'))}%",
+            "logic": f"本月/当日表现居前（今日领涨股：{t.get('today_leading_name') or t.get('leading') or '-'}）。",
+            "strategy": "聚焦核心前排与大资金容量中军，回踩均线低吸不追高。",
+        })
+
+    cands = [
+        {**c, "tier": "短线情绪高弹性标", "logic": f"涨幅 {c.get('pct_chg')}%，成交 {c.get('amount_yi')} 亿，活跃度居前。", "risk": "短线波动较大，严守止损纪律。"}
+        for c in (data_obj.get("emotion_candidates") or [])[:2]
+    ] + [
+        {**c, "tier": "机构趋势中军", "logic": f"成交 {c.get('amount_yi')} 亿，市值 {c.get('total_mv_yi')} 亿，趋势承接较好。", "risk": "大盘缩量时防冲高回落。"}
+        for c in (data_obj.get("trend_candidates") or [])[:3]
+    ]
+
+    wl_comments = [
+        watchlist_ai._generate_rule_comment(w, data_obj, now_str)
+        for w in (data_obj.get("watchlist") or [])
+        if w.get("matched") and w.get("close") is not None
+    ]
+
+    return {
+        "market_headline": headline,
+        "sentiment_phase": phase,
+        "prev_prediction_review": f"{date_iso} 全市场共 {up_cnt} 家上涨、{down_cnt} 家下跌，中位数 {med}%，封板率 {seal:.1f}%。",
+        "major_news": major_news,
+        "index_forecasts": index_forecasts,
+        "monthly_top3_themes": monthly_top3_themes,
+        "potential_stocks": cands,
+        "watchlist_comments": wl_comments,
+        "tomorrow_events": [
+            "观察两市成交额能否维持或放量，检验主线持续性。",
+            "跟踪自选股关键支撑/压力位与止盈止损预警状态。",
+        ],
+        "ai_engine": "内置量化规则引擎（兜底）",
+        "ai_updated_at": now_str,
+    }
+
+
+def _normalize_full_analysis(
+    raw: Any,
+    data_obj: dict[str, Any],
+    engine_label: str,
+    now_str: str,
+    fallback: dict[str, Any],
+) -> dict[str, Any]:
+    obj = raw if isinstance(raw, dict) else {}
+
+    # 1. 候选池精确数值回填（防止 LLM 篡改行情数值）
+    cand_map: dict[str, dict[str, Any]] = {}
+    for c in (data_obj.get("emotion_candidates") or []) + (data_obj.get("trend_candidates") or []):
+        sym = str(c.get("symbol") or "").strip()
+        if sym and sym not in cand_map:
+            cand_map[sym] = c
+
+    norm_picks: list[dict[str, Any]] = []
+    seen_picks: set[str] = set()
+    for p in (obj.get("potential_stocks") or []):
+        if not isinstance(p, dict):
+            continue
+        sym = str(p.get("symbol") or "").strip()
+        base = cand_map.get(sym)
+        if not base:
+            continue
+        if sym in seen_picks:
+            continue
+        seen_picks.add(sym)
+        norm_picks.append({
+            "name": base.get("name") or p.get("name"),
+            "symbol": sym,
+            "ts_code": base.get("ts_code") or p.get("ts_code"),
+            "tier": str(p.get("tier") or "核心关注").strip(),
+            "close": base.get("close"),
+            "pct_chg": base.get("pct_chg"),
+            "amount_yi": base.get("amount_yi"),
+            "total_mv_yi": base.get("total_mv_yi"),
+            "pe_ttm": base.get("pe_ttm"),
+            "turnover_rate": base.get("turnover_rate"),
+            "logic": str(p.get("logic") or "").strip() or f"成交 {base.get('amount_yi')} 亿，涨幅 {base.get('pct_chg')}%。",
+            "risk": str(p.get("risk") or "").strip() or "注意板块轮动与短线回撤风险。",
+        })
+    if len(norm_picks) < 3:
+        for fb in fallback.get("potential_stocks") or []:
+            sym = str(fb.get("symbol") or "")
+            if sym and sym not in seen_picks:
+                norm_picks.append(fb)
+                seen_picks.add(sym)
+            if len(norm_picks) >= 5:
+                break
+
+    # 2. 六大指数全覆盖校验
+    fb_idx_map = {x["name"]: x for x in (fallback.get("index_forecasts") or []) if isinstance(x, dict)}
+    raw_idx_map = {str(x.get("name") or "").strip(): x for x in (obj.get("index_forecasts") or []) if isinstance(x, dict)}
+    norm_indices: list[dict[str, Any]] = []
+    for nm in CORE_INDEX_NAMES:
+        item = raw_idx_map.get(nm)
+        fb = fb_idx_map.get(nm, {"name": nm, "stance": "震荡观察", "comment": "-"})
+        if item and str(item.get("comment") or "").strip():
+            norm_indices.append({
+                "name": nm,
+                "stance": str(item.get("stance") or fb["stance"]).strip(),
+                "comment": str(item.get("comment") or "").strip(),
+            })
+        else:
+            norm_indices.append(fb)
+
+    # 3. 自选股逐只校验补齐
+    all_wl = [w for w in (data_obj.get("watchlist") or []) if w.get("matched") and w.get("close") is not None]
+    raw_wc_map = {
+        str(x.get("symbol") or "").strip(): x
+        for x in (obj.get("watchlist_comments") or [])
+        if isinstance(x, dict) and x.get("symbol")
+    }
+    fb_wc_map = {x["symbol"]: x for x in (fallback.get("watchlist_comments") or [])}
+    norm_wc = [
+        watchlist_ai._normalize_comment(raw_wc_map.get(str(w["symbol"])), w, engine_label, now_str, fb_wc_map[str(w["symbol"])])
+        for w in all_wl
+    ]
+
+    major_news = [x for x in (obj.get("major_news") or []) if isinstance(x, dict) and x.get("title")] or fallback["major_news"]
+    themes = [x for x in (obj.get("monthly_top3_themes") or []) if isinstance(x, dict) and x.get("name")] or fallback["monthly_top3_themes"]
+    events = [str(x).strip() for x in (obj.get("tomorrow_events") or []) if str(x).strip()] or fallback["tomorrow_events"]
+
+    return {
+        "market_headline": str(obj.get("market_headline") or "").strip() or fallback["market_headline"],
+        "sentiment_phase": str(obj.get("sentiment_phase") or "").strip() or fallback["sentiment_phase"],
+        "prev_prediction_review": str(obj.get("prev_prediction_review") or "").strip() or fallback["prev_prediction_review"],
+        "major_news": major_news,
+        "index_forecasts": norm_indices,
+        "monthly_top3_themes": themes[:3],
+        "potential_stocks": norm_picks[:5],
+        "watchlist_comments": norm_wc,
+        "tomorrow_events": events,
+        "ai_engine": engine_label if obj else fallback["ai_engine"],
+        "ai_updated_at": now_str,
+    }
+
+
+def generate_full_review(
+    date_iso: str,
+    provider_override: str | None = None,
+    rerender: bool = True,
+) -> dict[str, Any]:
+    """为指定交易日生成全市场 + 自选股一体化 AI 复盘并落盘 _analysis.json"""
+    data_path = DATA_DIR / f"{date_iso}.json"
+    if not data_path.exists():
+        raise FileNotFoundError(f"未找到 {date_iso} 的行情数据文件 ({data_path})，请先拉取该日数据。")
+
+    data_obj = _read_json_safe(data_path)
+    if data_obj.get("is_trading_day") is False:
+        return {"ok": True, "skipped": True, "reason": "非交易日/休市", "date_iso": date_iso}
+
+    now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cfg = watchlist_ai.load_ai_config()
+    fallback = _generate_rule_full_analysis(date_iso, data_obj, now_str)
+
+    prev_ana = _find_prev_analysis(date_iso)
+    flash_news = _fetch_today_flash_news(date_iso)
+    sys_prompt, usr_prompt = _build_full_review_prompts(date_iso, data_obj, prev_ana, flash_news)
+
+    parsed, used_engine, fallback_reason = watchlist_ai.call_configured_llm(
+        sys_prompt,
+        usr_prompt,
+        provider_override=provider_override,
+        timeout_override=max(int(cfg.get("timeout_sec") or 45), 90),
+    )
+
+    final_analysis = _normalize_full_analysis(parsed, data_obj, used_engine, now_str, fallback)
+
+    ana_path = DATA_DIR / f"{date_iso}_analysis.json"
+    with FileRunLock(f"ai_review:{date_iso}"):
+        ana_path.parent.mkdir(parents=True, exist_ok=True)
+        ana_path.write_text(json.dumps(final_analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if rerender:
+        subprocess.run(
+            [sys.executable, str(BASE_DIR / "render_report.py"), "--date", date_iso, "--no-open"],
+            cwd=str(BASE_DIR),
+            check=False,
+        )
+
+    return {
+        "ok": True,
+        "skipped": False,
+        "date_iso": date_iso,
+        "engine": final_analysis["ai_engine"],
+        "fallback_reason": fallback_reason,
+        "watchlist_count": len(final_analysis["watchlist_comments"]),
+        "picks_count": len(final_analysis["potential_stocks"]),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="统一云端/本地 LLM 复盘入口（全市场 + 自选股）")
+    parser.add_argument("--date", required=True, help="目标日期 YYYY-MM-DD")
+    parser.add_argument("--mode", default="full", choices=["full", "watchlist"], help="full=全市场+自选股，watchlist=仅自选股")
+    parser.add_argument("--symbols", default="", help="mode=watchlist 时可选指定逗号分隔代码")
+    parser.add_argument("--provider", default="", help="可选：auto|gemini|openai|ollama|rule")
+    parser.add_argument("--no-render", action="store_true", help="写盘后不自动重新渲染报告")
+    args = parser.parse_args()
+
+    date_iso = args.date.strip()
+    if len(date_iso) == 8 and date_iso.isdigit():
+        date_iso = f"{date_iso[:4]}-{date_iso[4:6]}-{date_iso[6:8]}"
+
+    if args.mode == "watchlist":
+        syms = [s.strip() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
+        res = watchlist_ai.generate_watchlist_comments(
+            date_iso=date_iso,
+            symbols=syms,
+            provider_override=args.provider or None,
+            rerender=not args.no_render,
+        )
+        print(f"OK: watchlist_ai {date_iso} | engine={res['engine']} | count={res['count']}")
+    else:
+        res = generate_full_review(
+            date_iso=date_iso,
+            provider_override=args.provider or None,
+            rerender=not args.no_render,
+        )
+        if res.get("skipped"):
+            print(f"SKIP: {date_iso} ({res.get('reason')})")
+        else:
+            print(
+                f"OK: ai_review {date_iso} | engine={res['engine']} | "
+                f"picks={res['picks_count']} | watchlist={res['watchlist_count']}"
+            )
+    if res.get("fallback_reason"):
+        print(f"INFO: fallback_reason={res['fallback_reason']}")
+
+
+if __name__ == "__main__":
+    main()

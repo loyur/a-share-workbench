@@ -15,8 +15,11 @@ a-share-workbench/
 ├── server.py                # 盘后复盘 FastAPI 服务 + 盘中子服务生命周期托管 + 补跑与 SSE 日志流
 ├── common.py                # 动态路径定位、跨进程文件锁、watchlist.md 双向同步、完整性检查
 ├── fetch_data.py            # Tushare Pro 盘后行情/资金/龙虎榜/解禁抓取与增量缓存
+├── ai_review.py             # 统一云端/本地 LLM 全市场 + 自选股一体化 AI 复盘生成
+├── watchlist_ai.py          # 自选股多引擎 AI 点评（Gemini / OpenAI 兼容 / Ollama / 量化规则兜底）
 ├── render_report.py         # 盘后深度报告生成（Markdown + 离线 HTML + 纯数据兜底渲染）
 ├── web/                     # 桌面壳（shell.html）与盘后复盘前端（离线 ECharts 5）
+├── tests/                   # 盘后复盘与统一 AI 离线单元测试
 ├── assets/app.ico           # 桌面应用图标
 ├── config.example.json      # 密钥配置模板（复制为 config.json 后填写）
 ├── watchlist.example.md     # 自选股模板（复制为 watchlist.md 后填写）
@@ -47,8 +50,8 @@ a-share-workbench/
 
 3. **盘后深度复盘（根目录）**
    - **20 日情绪周期曲线 + 10 日题材轮动热力图 + 全 A 中位数**：完整复盘市场赚钱效应与主线切换。
-   - **自选股持仓管理与止盈/止损预警**：支持成本、仓位、止盈/止损价、未来 60 天解禁风险扫描与工作台内直接增删同步。
-   - **纯数据兜底渲染 + 控制台一键补跑**：即使未生成 AI 文本点评，也能完整渲染全部图表与量化卡片。
+   - **自选股持仓管理、资金流监控与多维 AI 点评**：支持成本、仓位、止盈/止损价、个股主力资金流/龙虎榜/20 日分位、未来 60 天解禁风险扫描与工作台内直接增删同步。
+   - **统一云端 LLM 复盘 + 启动/盘后自动静默补齐**：工作台复盘与盘中非 Laya AI 环节共用 `config.json` 的 `ai_review` 云端 LLM（盘中原 Laya 本地模型优先路径保持不变）；打开工作台及盘后 `16:15` 自动扫描并顺序补齐缺失行情、AI 复盘与报告。
 
 ---
 
@@ -72,6 +75,7 @@ cp watchlist.example.md watchlist.md
 编辑 `config.json` 填入你自己的凭证：
 - `tushare_token`：用于盘后复盘抓取日线、资金流、龙虎榜、解禁等数据（可选，仅盘后复盘需要）。
 - `fuyao_api_key`：同花顺扶摇（Hithink Fuyao Financial-API）密钥，用于盘中实时行情与市场广度通道（可选；未配置时自动降级到腾讯/新浪通道）。
+- `ai_review` / `auto_sync`：统一云端 LLM（Gemini / OpenAI 兼容如 DeepSeek）与启动/盘后自动静默补齐配置（也可在工作台内直接可视化配置）。
 
 ### 3. 启动桌面工作台
 - **独立桌面端（推荐）**：
@@ -87,7 +91,8 @@ cp watchlist.example.md watchlist.md
 
 ### 4. 运行离线单元测试
 ```bash
-python -m py_compile common.py fetch_data.py render_report.py server.py desktop_app.pyw
+python -m py_compile common.py fetch_data.py watchlist_ai.py ai_review.py render_report.py server.py desktop_app.pyw
+python -m unittest discover -s tests -v
 cd intraday
 python -m unittest discover -s tests -v
 ```

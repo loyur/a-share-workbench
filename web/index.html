@@ -25,8 +25,9 @@
       </div>
 
       <div class="topbar-actions">
-        <button id="btnCopyPrompt" class="btn btn-ghost" title="复制当前日期 AI 复盘提示词">复制AI提示词</button>
-        <button id="btnOpenTasks" class="btn btn-primary">补跑 / 拉数</button>
+        <button id="btnRunFullAi" class="btn btn-primary" title="使用已配置的云端 LLM 一键生成完整复盘（含自选股点评）">✨ 一键 AI 复盘</button>
+        <button id="btnOpenTasks" class="btn btn-ghost">⚡ 补齐 / 拉数</button>
+        <button id="btnCopyPrompt" class="btn btn-ghost" title="复制当前日期 AI 复盘提示词">复制提示词</button>
         <button id="btnOpenWatchlist" class="btn btn-ghost">自选股管理</button>
         <button id="btnToggleNote" class="btn btn-ghost">复盘日记</button>
         <button id="btnTheme" class="icon-btn" title="切换深浅色主题">☀</button>
@@ -46,10 +47,17 @@
 
       <!-- Main Dashboard -->
       <main id="mainContent" class="main-content">
+        <div id="autoSyncBar" class="auto-sync-bar hidden">
+          <span id="autoSyncBarText">⚡ 正在后台自动补齐缺失数据与 AI 复盘...</span>
+          <button id="btnViewAutoSyncLog" class="mini-btn">查看实时日志</button>
+        </div>
         <div id="emptyState" class="empty-state hidden">
           <h2>暂无该日复盘数据</h2>
-          <p>请点击右上角「补跑 / 拉数」拉取当日行情数据，或从左侧选择其他交易日。</p>
-          <button id="btnQuickFetch" class="btn btn-primary">立即拉取该日数据</button>
+          <p>点击下方一键补齐全部缺失交易日，或仅拉取当前日期行情。</p>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
+            <button id="btnEmptySyncAll" class="btn btn-primary">⚡ 一键补齐全部缺失</button>
+            <button id="btnQuickFetch" class="btn btn-ghost">仅拉取该日数据</button>
+          </div>
         </div>
         <div id="dashboard" class="dashboard hidden">
           <div id="bannerZone" class="banner-zone"></div>
@@ -177,7 +185,11 @@
           <section class="card">
             <div class="card-head">
               <div class="card-title"><span class="num-badge">6</span>自选股专项监控（含盈亏、止盈止损预警与解禁排雷）</div>
-              <button id="btnEditWlInline" class="mini-btn">编辑自选股</button>
+              <div class="wl-head-actions">
+                <span id="wlAiEngineBadge" class="tag-pill clickable-pill" title="点击配置 AI 点评引擎">AI: 检测中...</span>
+                <button id="btnRunWlAiAll" class="btn btn-primary btn-sm">✨ AI 点评全部自选</button>
+                <button id="btnEditWlInline" class="mini-btn">编辑自选股</button>
+              </div>
             </div>
             <div id="watchlistContainer"></div>
           </section>
@@ -260,16 +272,36 @@
         <button class="mini-btn modal-close" data-close="modalTasks">✕</button>
       </div>
       <div class="modal-body">
+        <div id="syncMissingPanel" class="sync-missing-panel">
+          <div class="sync-missing-info">
+            <strong>智能一键补齐（无需逐日选择）</strong>
+            <div id="syncMissingSummary" class="muted-xs">自动扫描缺行情、待补 AI 复盘与缺报告日期并按时间顺序批量补齐。</div>
+          </div>
+          <button id="btnSyncMissingAll" class="btn btn-primary">⚡ 一键补齐全部缺失</button>
+        </div>
         <div class="form-row">
-          <label>目标日期</label>
+          <label class="chk-label"><input id="chkAutoSyncEnabled" type="checkbox" checked /> 启动工作台与盘后(16:15)自动静默补齐（无需手动点击）</label>
+        </div>
+        <div class="form-row">
+          <label>AI 复盘模式（拉数与补齐共用云端 LLM）</label>
+          <select id="taskAiModeSelect">
+            <option value="full">完整 AI 复盘（全市场 + 自选股，推荐）</option>
+            <option value="watchlist">仅自选股 AI 点评</option>
+            <option value="none">不运行 AI</option>
+          </select>
+        </div>
+        <hr class="modal-sep" />
+        <div class="form-row">
+          <label>单日指定日期（可选）</label>
           <input id="taskDateInput" type="date" />
         </div>
         <div id="taskMissingChips" class="chips-row"></div>
         <div class="form-row">
-          <label>执行模式</label>
+          <label>单日执行模式</label>
           <select id="taskModeSelect">
-            <option value="fetch_and_render">拉取当日行情并渲染报告（推荐）</option>
-            <option value="backfill_20d">回填近 20 日情绪曲线/热力图缓存 + 渲染</option>
+            <option value="fetch_and_render">拉取当日行情 + AI 复盘并渲染报告（推荐）</option>
+            <option value="ai_only">仅运行云端 AI 完整复盘并渲染</option>
+            <option value="backfill_20d">回填近 20 日情绪曲线/热力图缓存 + AI + 渲染</option>
             <option value="render_only">仅重新渲染（不重新拉 Tushare 接口）</option>
           </select>
         </div>
@@ -283,6 +315,69 @@
         <div>
           <button class="btn btn-ghost modal-close" data-close="modalTasks">关闭</button>
           <button id="btnStartTask" class="btn btn-primary">开始执行</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: AI Engine Config -->
+  <div id="modalAiConfig" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>复盘 AI 引擎设置（全市场复盘与自选股共用）</h3>
+        <button class="mini-btn modal-close" data-close="modalAiConfig">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>引擎优先级（auto 按 Gemini → OpenAI 兼容 → 本地 Ollama → 量化规则兜底）</label>
+          <select id="aiProviderSelect">
+            <option value="auto">自动选择（推荐）</option>
+            <option value="gemini">优先 Gemini API</option>
+            <option value="openai">优先 OpenAI 兼容接口</option>
+            <option value="ollama">优先本地 Ollama / LM Studio</option>
+            <option value="rule">仅内置量化规则引擎（免 Key）</option>
+          </select>
+        </div>
+        <div class="ai-cfg-grid">
+          <div class="form-row">
+            <label>Gemini API Key <span id="aiGeminiKeyHint" class="muted-xs"></span></label>
+            <input id="aiGeminiKeyInput" type="password" placeholder="留空表示不修改现有 Key" autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <label>Gemini 模型</label>
+            <input id="aiGeminiModelInput" type="text" placeholder="gemini-2.5-flash" />
+          </div>
+          <div class="form-row">
+            <label>Gemini Base URL</label>
+            <input id="aiGeminiBaseInput" type="text" placeholder="https://generativelanguage.googleapis.com" />
+          </div>
+          <div class="form-row">
+            <label>OpenAI 兼容 API Key <span id="aiOpenaiKeyHint" class="muted-xs"></span></label>
+            <input id="aiOpenaiKeyInput" type="password" placeholder="留空表示不修改现有 Key" autocomplete="off" />
+          </div>
+          <div class="form-row">
+            <label>OpenAI 兼容 Base URL</label>
+            <input id="aiOpenaiBaseInput" type="text" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div class="form-row">
+            <label>OpenAI 兼容模型</label>
+            <input id="aiOpenaiModelInput" type="text" placeholder="gpt-4o-mini" />
+          </div>
+          <div class="form-row">
+            <label>本地 Ollama 地址</label>
+            <input id="aiOllamaBaseInput" type="text" placeholder="http://127.0.0.1:11434" />
+          </div>
+          <div class="form-row">
+            <label>本地 Ollama 模型 <span id="aiOllamaStatusHint" class="muted-xs"></span></label>
+            <input id="aiOllamaModelInput" type="text" placeholder="留空自动选首个已安装模型" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="aiActiveEngineLabel" class="tag-pill">-</span>
+        <div>
+          <button class="btn btn-ghost modal-close" data-close="modalAiConfig">取消</button>
+          <button id="btnSaveAiConfig" class="btn btn-primary">保存配置</button>
         </div>
       </div>
     </div>

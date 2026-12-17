@@ -882,9 +882,41 @@ def main():
             except Exception:
                 pass
 
-        # 10. 自选股专项数据（含成本盈亏、止盈止损预警、估值市值、未来60日解禁排雷）
+        # 10. 自选股专项数据（含成本盈亏、止盈止损预警、估值市值、未来60日解禁排雷、主力资金、龙虎榜、量价特征）
         watchlist_entries = parse_watchlist_entries(WATCHLIST_PATH)
         watchlist_data = []
+        lhb_map: dict[str, dict[str, Any]] = {}
+        mf_start = (today_dt - datetime.timedelta(days=18)).strftime("%Y%m%d")
+        median_pct = market_breadth.get("median_pct_chg")
+
+        if watchlist_entries:
+            try:
+                lhb_rows = ts_call(token, "top_list", {"trade_date": today_str}, retries=1)
+                for lr in lhb_rows:
+                    code = lr.get("ts_code")
+                    if not code:
+                        continue
+                    rec = lhb_map.setdefault(code, {"net_buy_wan": 0.0, "reasons": []})
+                    if lr.get("net_amount") is not None:
+                        rec["net_buy_wan"] += float(lr["net_amount"]) / 1e4
+                    reason = str(lr.get("reason") or "").strip()
+                    if reason and reason not in rec["reasons"]:
+                        rec["reasons"].append(reason)
+                for rec in lhb_map.values():
+                    rec["net_buy_wan"] = round(rec["net_buy_wan"], 1)
+            except Exception:
+                lhb_map = {}
+
+        def _calc_main_flow_wan(row: dict[str, Any]) -> float | None:
+            keys = ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount")
+            if all(row.get(k) is not None for k in keys):
+                return (float(row["buy_lg_amount"]) + float(row["buy_elg_amount"])) - (
+                    float(row["sell_lg_amount"]) + float(row["sell_elg_amount"])
+                )
+            if row.get("net_mf_amount") is not None:
+                return float(row["net_mf_amount"])
+            return None
+
         for entry in watchlist_entries:
             item = entry["raw"]
             matched = None
@@ -947,6 +979,109 @@ def main():
             note = entry["cleaned"]
             note = note.replace(matched["name"], "").replace(matched["symbol"], "").replace(ts_code, "").strip()
 
+            # 个股主力资金流向（双接口静默降级）
+            main_net_flow_wan = None
+            main_net_flow_5d_wan = None
+            net_mf_amount_wan = None
+            main_net_ratio_pct = None
+            amount_yi_val = round_or_none(float(cur["amount"]) / 1e5, 2) if cur.get("amount") is not None else None
+
+            try:
+                mf_rows = ts_call(
+                    token,
+                    "moneyflow",
+                    {"ts_code": ts_code, "start_date": mf_start, "end_date": today_str},
+                    retries=1,
+                )
+                mf_rows.sort(key=lambda x: x.get("trade_date", ""))
+                if mf_rows:
+                    if mf_rows[-1].get("trade_date") == today_str:
+                        main_net_flow_wan = round_or_none(_calc_main_flow_wan(mf_rows[-1]), 1)
+                        net_mf_amount_wan = round_or_none(mf_rows[-1].get("net_mf_amount"), 1)
+                    vals_5d = [_calc_main_flow_wan(r) for r in mf_rows[-5:]]
+                    vals_5d_valid = [v for v in vals_5d if v is not None]
+                    if vals_5d_valid:
+                        main_net_flow_5d_wan = round(sum(vals_5d_valid), 1)
+                    if main_net_flow_wan is not None and amount_yi_val and amount_yi_val > 0:
+                        main_net_ratio_pct = round(main_net_flow_wan / (amount_yi_val * 10000.0) * 100.0, 2)
+            except Exception:
+                pass
+
+            if main_net_flow_wan is None:
+                try:
+                    mf_dc_rows = ts_call(
+                        token,
+                        "moneyflow_dc",
+                        {"ts_code": ts_code, "trade_date": today_str},
+                        retries=1,
+                    )
+                    if mf_dc_rows:
+                        r_dc = mf_dc_rows[0]
+                        if r_dc.get("net_amount") is not None:
+                            main_net_flow_wan = round_or_none(r_dc.get("net_amount"), 1)
+                        if r_dc.get("net_amount_rate") is not None:
+                            main_net_ratio_pct = round_or_none(r_dc.get("net_amount_rate"), 2)
+                except Exception:
+                    pass
+
+            # 量价与均线衍生特征
+            high_20d = round_or_none(max(float(r["high"]) for r in s_rows[-20:]), 2)
+            low_20d = round_or_none(min(float(r["low"]) for r in s_rows[-20:]), 2)
+            pos_20d_pct = (
+                round_or_none((closes[-1] - low_20d) / (high_20d - low_20d) * 100.0, 1)
+                if high_20d is not None and low_20d is not None and high_20d > low_20d
+                else None
+            )
+            pre_close = float(cur["pre_close"]) if cur.get("pre_close") is not None else None
+            amplitude_pct = (
+                round_or_none((float(cur["high"]) - float(cur["low"])) / pre_close * 100.0, 2)
+                if pre_close and pre_close > 0 and cur.get("high") is not None and cur.get("low") is not None
+                else None
+            )
+            if closes[-1] > ma5 > ma10 > ma20:
+                ma_alignment = "多头排列"
+            elif closes[-1] < ma5 < ma10 < ma20:
+                ma_alignment = "空头排列"
+            elif ma20 > 0 and (max(ma5, ma10, ma20) - min(ma5, ma10, ma20)) / ma20 <= 0.025:
+                ma_alignment = "均线粘合"
+            else:
+                ma_alignment = "均线震荡"
+
+            bias_ma5_pct = round_or_none((closes[-1] / ma5 - 1.0) * 100.0, 2) if ma5 > 0 else None
+            bias_ma20_pct = round_or_none((closes[-1] / ma20 - 1.0) * 100.0, 2) if ma20 > 0 else None
+
+            streak_days = 0
+            for r in reversed(s_rows):
+                p = float(r.get("pct_chg") or 0.0)
+                if streak_days == 0:
+                    if p > 0:
+                        streak_days = 1
+                    elif p < 0:
+                        streak_days = -1
+                    else:
+                        break
+                elif streak_days > 0 and p > 0:
+                    streak_days += 1
+                elif streak_days < 0 and p < 0:
+                    streak_days -= 1
+                else:
+                    break
+
+            alpha_vs_median_pct = (
+                round_or_none(float(cur["pct_chg"]) - float(median_pct), 2)
+                if cur.get("pct_chg") is not None and median_pct is not None
+                else None
+            )
+            recent_5d = [
+                {
+                    "date": r["trade_date"],
+                    "close": round_or_none(r.get("close"), 2),
+                    "pct_chg": round_or_none(r.get("pct_chg"), 2),
+                    "amount_yi": round_or_none(float(r["amount"]) / 1e5, 2) if r.get("amount") is not None else None,
+                }
+                for r in s_rows[-5:]
+            ]
+
             watchlist_data.append(
                 {
                     "input": item,
@@ -956,9 +1091,14 @@ def main():
                     "name": matched["name"],
                     "industry": matched.get("industry", ""),
                     "trade_date": cur["trade_date"],
+                    "open": round_or_none(cur.get("open"), 2),
+                    "high": round_or_none(cur.get("high"), 2),
+                    "low": round_or_none(cur.get("low"), 2),
+                    "pre_close": round_or_none(pre_close, 2),
                     "close": round_or_none(cur["close"], 2),
                     "pct_chg": round_or_none(cur["pct_chg"], 2),
-                    "amount_yi": round_or_none(float(cur["amount"]) / 1e5, 2) if cur.get("amount") is not None else None,
+                    "amplitude_pct": amplitude_pct,
+                    "amount_yi": amount_yi_val,
                     "total_mv_yi": round_or_none(float(db["total_mv"]) / 1e4, 1) if db.get("total_mv") is not None else None,
                     "pe_ttm": round_or_none(db.get("pe_ttm"), 1),
                     "pb": round_or_none(db.get("pb"), 2),
@@ -967,10 +1107,22 @@ def main():
                     "ma5": round_or_none(ma5, 2),
                     "ma10": round_or_none(ma10, 2),
                     "ma20": round_or_none(ma20, 2),
+                    "ma_alignment": ma_alignment,
+                    "bias_ma5_pct": bias_ma5_pct,
+                    "bias_ma20_pct": bias_ma20_pct,
                     "pct_5d": round_or_none(pct_5d, 2),
                     "mtd_pct": round_or_none(mtd_pct, 2),
-                    "high_20d": round_or_none(max(float(r["high"]) for r in s_rows[-20:]), 2),
-                    "low_20d": round_or_none(min(float(r["low"]) for r in s_rows[-20:]), 2),
+                    "high_20d": high_20d,
+                    "low_20d": low_20d,
+                    "pos_20d_pct": pos_20d_pct,
+                    "streak_days": streak_days,
+                    "alpha_vs_median_pct": alpha_vs_median_pct,
+                    "main_net_flow_wan": main_net_flow_wan,
+                    "main_net_flow_5d_wan": main_net_flow_5d_wan,
+                    "net_mf_amount_wan": net_mf_amount_wan,
+                    "main_net_ratio_pct": main_net_ratio_pct,
+                    "lhb": lhb_map.get(ts_code),
+                    "recent_5d": recent_5d,
                     "cost_price": cost_price,
                     "position": entry["position"],
                     "pnl_pct": pnl_pct,

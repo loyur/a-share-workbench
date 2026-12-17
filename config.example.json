@@ -1,4 +1,24 @@
 {
   "tushare_token": "YOUR_TUSHARE_TOKEN_HERE",
-  "fuyao_api_key": "YOUR_FUYAO_API_KEY_HERE"
+  "fuyao_api_key": "YOUR_FUYAO_API_KEY_HERE",
+  "ai_review": {
+    "provider": "auto",
+    "gemini_api_key": "",
+    "gemini_model": "gemini-2.5-flash",
+    "gemini_base_url": "https://generativelanguage.googleapis.com",
+    "openai_api_key": "",
+    "openai_base_url": "https://api.openai.com/v1",
+    "openai_model": "gpt-4o-mini",
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "ollama_model": "",
+    "timeout_sec": 45
+  },
+  "auto_sync": {
+    "enabled": true,
+    "ai_mode": "full",
+    "interval_minutes": 15,
+    "after_close_hour": 16,
+    "after_close_minute": 15,
+    "max_days": 20
+  }
 }

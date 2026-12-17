@@ -1374,6 +1374,10 @@
         badge.textContent = `Laya 双模型在线 (RTX 3060)`;
         badge.className = "badge badge-bull";
         badge.title = layaStatus.checkpoint || "news + t0";
+      } else if (aiStatus && aiStatus.cloud_configured) {
+        badge.textContent = `云端LLM: ${aiStatus.cloud_model}`;
+        badge.className = "badge badge-bull";
+        badge.title = `工作台统一云端 LLM (${aiStatus.cloud_provider})`;
       } else if (aiStatus && aiStatus.ollama_online) {
         badge.textContent = `Ollama: ${aiStatus.model}`;
         badge.className = "badge badge-bull";
@@ -1521,7 +1525,7 @@
       );
       if (!res.ok) throw new Error("5m高抛低吸扫描失败");
       const data = await res.json();
-      renderAiStatus(null, data.laya_status);
+      renderAiStatus(data.ai_status, data.laya_status);
       renderT0Scan(data);
       if (recordHistory) state.aiCountdownSec = 300;
     } catch (_) {

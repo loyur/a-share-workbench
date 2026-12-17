@@ -29,7 +29,7 @@ import uvicorn
 import webview
 
 from common import ASSETS_DIR, DESKTOP_STATE_PATH
-from server import create_app, intraday_mgr
+from server import auto_sync_mgr, create_app, intraday_mgr
 
 _LOG_FH = None
 
@@ -107,7 +107,7 @@ def main():
         except Exception:
             pass
 
-    app = create_app(on_focus=on_focus)
+    app = create_app(on_focus=on_focus, enable_auto_sync=True)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", use_colors=False)
     uv_server = uvicorn.Server(config)
 
@@ -144,6 +144,7 @@ def main():
     window_ref.append(win)
 
     def on_closed():
+        auto_sync_mgr.stop()
         uv_server.should_exit = True
         intraday_mgr.shutdown_if_managed()
         try:

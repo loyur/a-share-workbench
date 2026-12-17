@@ -301,6 +301,85 @@ def _load_json_safe(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def has_full_market_analysis(ana_obj: dict[str, Any] | None) -> bool:
+    """判断 _analysis.json 是否包含全市场主线/指数/要闻复盘（区别于仅含自选股 AI 点评）"""
+    if not isinstance(ana_obj, dict) or not ana_obj:
+        return False
+    return bool(
+        str(ana_obj.get("market_headline") or "").strip()
+        or ana_obj.get("major_news")
+        or ana_obj.get("index_forecasts")
+    )
+
+
+def has_watchlist_ai(ana_obj: dict[str, Any] | None) -> bool:
+    """判断 _analysis.json 是否已包含自选股 AI 点评"""
+    if not isinstance(ana_obj, dict):
+        return False
+    wc = ana_obj.get("watchlist_comments")
+    return isinstance(wc, list) and len(wc) > 0
+
+
+DEFAULT_AUTO_SYNC_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "ai_mode": "full",
+    "interval_minutes": 15,
+    "after_close_hour": 16,
+    "after_close_minute": 15,
+    "max_days": 20,
+}
+
+
+def load_auto_sync_config() -> dict[str, Any]:
+    """读取 config.json 中的 auto_sync 配置，缺省时自动启用盘后静默补齐"""
+    cfg = dict(DEFAULT_AUTO_SYNC_CONFIG)
+    root = _load_json_safe(CONFIG_PATH) or {}
+    raw = root.get("auto_sync")
+    if isinstance(raw, dict):
+        if "enabled" in raw:
+            cfg["enabled"] = bool(raw["enabled"])
+        if raw.get("ai_mode") in ("full", "watchlist", "none"):
+            cfg["ai_mode"] = raw["ai_mode"]
+        for k, lo, hi, default_v in (
+            ("interval_minutes", 5, 180, 15),
+            ("after_close_hour", 15, 23, 16),
+            ("after_close_minute", 0, 59, 15),
+            ("max_days", 1, 60, 20),
+        ):
+            if raw.get(k) is not None:
+                try:
+                    cfg[k] = max(lo, min(hi, int(raw[k])))
+                except Exception:
+                    cfg[k] = default_v
+    return cfg
+
+
+def save_auto_sync_config(patch: dict[str, Any]) -> dict[str, Any]:
+    """原子更新 config.json 中的 auto_sync 配置段，保留其他密钥与设置"""
+    with FileRunLock("save_auto_sync_config"):
+        root = _load_json_safe(CONFIG_PATH) or {}
+        current = load_auto_sync_config()
+        if "enabled" in patch and patch["enabled"] is not None:
+            current["enabled"] = bool(patch["enabled"])
+        if patch.get("ai_mode") in ("full", "watchlist", "none"):
+            current["ai_mode"] = patch["ai_mode"]
+        for k, lo, hi in (
+            ("interval_minutes", 5, 180),
+            ("after_close_hour", 15, 23),
+            ("after_close_minute", 0, 59),
+            ("max_days", 1, 60),
+        ):
+            if patch.get(k) is not None:
+                try:
+                    current[k] = max(lo, min(hi, int(patch[k])))
+                except Exception:
+                    pass
+        root["auto_sync"] = current
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(root, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return load_auto_sync_config()
+
+
 def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
     """
     检查最近 max_days 个已收盘交易日的数据、分析与报告完整性。
@@ -344,15 +423,15 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
         note_path = NOTES_DIR / f"{d_iso}.md"
 
         has_data = data_path.exists()
-        has_analysis = ana_path.exists()
+        ana_obj = _load_json_safe(ana_path) if ana_path.exists() else None
+        has_analysis = has_full_market_analysis(ana_obj)
+        has_wl_ai = has_watchlist_ai(ana_obj)
         has_html = html_path.exists()
         has_note = note_path.exists() and bool(note_path.read_text(encoding="utf-8").strip())
 
         data_obj = _load_json_safe(data_path) if has_data else None
         if data_obj is not None and data_obj.get("is_trading_day") is False:
             continue
-
-        ana_obj = _load_json_safe(ana_path) if has_analysis else None
 
         if has_data and has_analysis and has_html:
             status = "complete"
@@ -383,6 +462,7 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
                 "status": status,
                 "has_data": has_data,
                 "has_analysis": has_analysis,
+                "has_watchlist_ai": has_wl_ai,
                 "has_html": has_html,
                 "has_note": has_note,
                 "headline": (ana_obj or {}).get("market_headline", ""),
@@ -417,7 +497,7 @@ def build_ai_review_prompt(date_iso: str) -> str:
         f"请基于已拉取的精确行情数据，为 {date_cn}（{date_iso}）生成 A 股市场每日复盘分析，全程使用简体中文输出。\n\n"
         f"1. 读取精确数据文件：{data_file}\n"
         f"   - 重点关注 `market_breadth`（含 `median_pct_chg` 全市场涨跌幅中位数）、`sentiment`、`sentiment_series_20d`（近 20 日情绪周期轨迹）、"
-        f"`theme_heatmap_10d`（近 10 日题材轮动热力图）、`indices`、`concepts_top10`、`concepts_mtd_top15`、`moneyflow_top5/bottom5`、`watchlist`（含 `alert_status` 止盈止损状态）及 `data_quality`。\n"
+        f"`theme_heatmap_10d`（近 10 日题材轮动热力图）、`indices`、`concepts_top10`、`concepts_mtd_top15`、`moneyflow_top5/bottom5`、`watchlist`（含 `main_net_flow_wan`/`main_net_flow_5d_wan`/`ma_alignment`/`pos_20d_pct`/`alpha_vs_median_pct`/`lhb`/`alert_status` 止盈止损状态/`upcoming_floats`）及 `data_quality`。\n"
         f"   - 严禁编造或篡改任何行情数字；若 `data_quality.warnings` 非空，须在分析中如实说明。\n"
         f"2. 结合联网搜索（关键词务必带上“{date_cn}”）补充当日宏观政策、领涨主线催化、自选股重要公告与次日重大财经日历。\n"
         f"3. 将结构化复盘写入：{analysis_file}（UTF-8 编码），严格包含字段：\n"
@@ -426,11 +506,11 @@ def build_ai_review_prompt(date_iso: str) -> str:
         f"   - `index_forecasts`（6 大核心指数，含 name/stance/comment）\n"
         f"   - `monthly_top3_themes`（3 个对象，含 name/tag/logic/strategy）\n"
         f"   - `potential_stocks`（5 只分层潜力股：2 只短线情绪高弹性 + 3 只机构趋势中军，精确保留 close/pct_chg/amount_yi/total_mv_yi/pe_ttm/turnover_rate，含 logic/risk）\n"
-        f"   - `watchlist_comments`（每只自选股含 symbol/status_tag/comment/suggestion）\n"
+        f"   - `watchlist_comments`（必须逐只覆盖 `watchlist` 中所有已匹配股票，每只含 symbol/name/action_signal（偏强持有|持有观察|逢高减仓|低吸试错|警戒防守|观望等待）/status_tag/support_level/resistance_level/technical_view/capital_view/comment/suggestion/risk_points）\n"
         f"   - `tomorrow_events`（次日重点关注事件数组）\n"
         f"4. 写完后运行命令重新渲染并同步工作台：\n"
         f"   python {render_script} --date {date_iso}\n"
-        f"5. 完成后在对话中输出精炼核心复盘摘要并提示在「A股全天候工作台」查看，无需附带静态 HTML/Markdown 文件链接。\n"
+        f"5. 完成后在对话中输出精炼核心复盘摘要（含每只自选股的核心结论与操作计划）并提示在「A股全天候工作台」查看，无需附带静态 HTML/Markdown 文件链接。\n"
     )
 
 

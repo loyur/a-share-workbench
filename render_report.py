@@ -34,6 +34,7 @@ from common import (
     REPORTS_DIR,
     WATCHLIST_PATH,
     FileRunLock,
+    has_full_market_analysis,
 )
 
 
@@ -387,12 +388,67 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
             else:
                 float_warn = '<div class="float-ok">排雷扫描：未来 60 天无限售股解禁计划</div>'
 
+            def _fmt_flow_html(wan: Any) -> str:
+                if wan is None:
+                    return ""
+                v = float(wan)
+                cls = "up-text" if v >= 0 else "down-text"
+                txt = f"{abs(v) / 10000:.2f}亿" if abs(v) >= 10000 else f"{abs(v):.1f}万"
+                sign = "+" if v >= 0 else "-"
+                return f'<strong class="{cls}">{sign}{txt}</strong>'
+
+            extra_m = []
+            if w.get("main_net_flow_wan") is not None:
+                extra_m.append(f'<span>主力净流 {_fmt_flow_html(w.get("main_net_flow_wan"))}</span>')
+            if w.get("main_net_flow_5d_wan") is not None:
+                extra_m.append(f'<span>5日主力 {_fmt_flow_html(w.get("main_net_flow_5d_wan"))}</span>')
+            if w.get("pos_20d_pct") is not None:
+                extra_m.append(f'<span>20日分位 <strong>{fmt_num(w.get("pos_20d_pct"), 1)}%</strong></span>')
+            if w.get("alpha_vs_median_pct") is not None:
+                extra_m.append(f'<span>超额 <strong class="{pct_cls(w.get("alpha_vs_median_pct"))}">{fmt_pct(w.get("alpha_vs_median_pct"))}</strong></span>')
+            if w.get("ma_alignment"):
+                extra_m.append(f'<span>均线 <strong>{esc(w.get("ma_alignment"))}</strong></span>')
+            if w.get("lhb"):
+                extra_m.append('<span class="up-text"><strong>龙虎榜</strong></span>')
+            extra_metrics_html = "\n            ".join(extra_m)
+
+            sig = wc.get("action_signal")
+            sig_badge = ""
+            if sig:
+                s_cls = "badge-up" if ("偏强" in sig or "低吸" in sig) else ("badge-gold" if ("警戒" in sig or "减仓" in sig) else "badge-blue")
+                sig_badge = f'<span class="badge {s_cls}">{esc(sig)}</span> '
+
+            levels_html = ""
+            if wc.get("support_level") is not None or wc.get("resistance_level") is not None:
+                sup_s = fmt_num(wc.get("support_level")) if wc.get("support_level") is not None else "-"
+                res_s = fmt_num(wc.get("resistance_level")) if wc.get("resistance_level") is not None else "-"
+                levels_html = f'<div class="wl-levels"><span>参考支撑：<strong>{sup_s}</strong></span><span>参考压力：<strong>{res_s}</strong></span></div>'
+
+            if wc.get("technical_view") or wc.get("capital_view"):
+                parts_body = []
+                if wc.get("technical_view"):
+                    parts_body.append(f'<div><strong>技术量价：</strong>{esc(wc.get("technical_view"))}</div>')
+                if wc.get("capital_view"):
+                    parts_body.append(f'<div><strong>资金筹码：</strong>{esc(wc.get("capital_view"))}</div>')
+                if wc.get("comment"):
+                    parts_body.append(f'<div><strong>综合点评：</strong>{esc(wc.get("comment"))}</div>')
+                body_html = f'<div class="stock-body wl-ai-sections">{"".join(parts_body)}</div>'
+            else:
+                body_html = f'<div class="stock-body"><strong>技术与基本面：</strong>{esc(wc.get("comment") or "待补充 AI 个股点评")}</div>'
+
+            risk_html = f'<div class="float-warn"><strong>风险提示：</strong>{esc(wc.get("risk_points"))}</div>' if wc.get("risk_points") else ""
+            meta_html = (
+                f'<div class="muted-xs" style="display:flex;justify-content:space-between;"><span>引擎：{esc(wc.get("engine") or "AI 复盘")}</span><span>{esc(wc.get("updated_at") or "")}</span></div>'
+                if (wc.get("engine") or wc.get("updated_at"))
+                else ""
+            )
+
             wl_cards.append(
                 f"""
         <div class="stock-card">
           <div class="stock-head">
             <div><span class="stock-name">{esc(w.get('name'))}</span><span class="stock-code">{esc(sym)}</span></div>
-            <span class="badge {b_cls}">{esc(wc.get('status_tag') or w.get('industry'))}</span>
+            <div>{sig_badge}<span class="badge {b_cls}">{esc(wc.get('status_tag') or w.get('industry'))}</span></div>
           </div>
           <div class="stock-metrics">
             <span>收盘 <strong>{fmt_num(w.get('close'))}</strong></span>
@@ -403,13 +459,17 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
             <span>换手 <strong>{fmt_num(w.get('turnover_rate'))}%</strong></span>
             <span>5日 <strong>{fmt_pct(w.get('pct_5d'))}</strong> / 本月 <strong>{fmt_pct(w.get('mtd_pct'))}</strong></span>
             <span>MA5 <strong>{fmt_num(w.get('ma5'))}</strong> · MA10 <strong>{fmt_num(w.get('ma10'))}</strong> · MA20 <strong>{fmt_num(w.get('ma20'))}</strong></span>
+            {extra_metrics_html}
             {pnl_html}
             {tp_sl_html}
           </div>
+          {levels_html}
           {alert_html}
           {float_warn}
-          <div class="stock-body"><strong>技术与基本面：</strong>{esc(wc.get('comment', '待补充 AI 个股点评' if not has_analysis else ''))}</div>
-          <div class="stock-risk">观察建议：{esc(wc.get('suggestion', w.get('user_note') or '-'))}</div>
+          {body_html}
+          <div class="stock-risk">操作建议：{esc(wc.get('suggestion') or w.get('user_note') or '-')}</div>
+          {risk_html}
+          {meta_html}
         </div>"""
             )
         wl_section_html = '<div class="stock-grid">' + "".join(wl_cards) + "</div>"
@@ -598,6 +658,8 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
     .stock-metrics {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-muted); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-variant-numeric: tabular-nums; }}
     .stock-body {{ font-size: 13.5px; }}
     .stock-risk {{ font-size: 12.5px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 7px 10px; margin-top: auto; }}
+    .wl-levels {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); background: var(--surface); border: 1px dashed var(--border); border-radius: 7px; padding: 5px 9px; font-variant-numeric: tabular-nums; }}
+    .wl-ai-sections {{ display: flex; flex-direction: column; gap: 4px; }}
     .float-ok {{ font-size: 12px; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 7px; padding: 5px 9px; }}
     .float-warn {{ font-size: 12px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 7px; padding: 5px 9px; font-weight: 600; }}
     .alert-tp {{ font-size: 12px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 5px 9px; font-weight: 600; }}
@@ -878,9 +940,19 @@ def render_markdown(data: dict[str, Any], analysis: dict[str, Any], has_analysis
             continue
         wc = wl_comments.get(w.get("symbol"), {})
         pnl_part = f"｜成本 {fmt_num(w['cost_price'])}，浮盈 {fmt_pct(w['pnl_pct'])}" if w.get("cost_price") is not None else ""
+        mf_part = f"｜主力净流 {w['main_net_flow_wan']:+.1f}万" if w.get("main_net_flow_wan") is not None else ""
         alert_part = f"｜**预警：{w['alert_message']}**" if w.get("alert_message") else ""
+        sig_part = f"[{wc['action_signal']}] " if wc.get("action_signal") else ""
+        lvl_part = (
+            f" 支撑 {fmt_num(wc.get('support_level'))} / 压力 {fmt_num(wc.get('resistance_level'))}。"
+            if (wc.get("support_level") is not None or wc.get("resistance_level") is not None)
+            else ""
+        )
+        detail_parts = [wc.get("technical_view", ""), wc.get("capital_view", ""), wc.get("comment", "")]
+        detail_txt = " ".join(p for p in detail_parts if p)
+        risk_part = f" **风险**：{wc['risk_points']}" if wc.get("risk_points") else ""
         lines.append(
-            f"- **{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{pnl_part}{alert_part}。{wc.get('comment','')} **建议**：{wc.get('suggestion', w.get('user_note') or '-')}"
+            f"- {sig_part}**{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{mf_part}{pnl_part}{alert_part}。{lvl_part}{detail_txt} **建议**：{wc.get('suggestion') or w.get('user_note') or '-'}{risk_part}"
         )
 
     lines += ["", "## 六、历史推荐跟踪与前日预判复盘", ""]
@@ -1115,8 +1187,8 @@ def main():
 
     with FileRunLock(f"render_report:{date_iso}"):
         data = json.loads(data_path.read_text(encoding="utf-8"))
-        has_analysis = analysis_path.exists()
-        analysis = json.loads(analysis_path.read_text(encoding="utf-8")) if has_analysis else {}
+        analysis = json.loads(analysis_path.read_text(encoding="utf-8")) if analysis_path.exists() else {}
+        has_analysis = has_full_market_analysis(analysis)
 
         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
         html_out = render_html(data, analysis, has_analysis=has_analysis)

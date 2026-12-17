@@ -7,6 +7,14 @@
     sentMode: "effect", // effect | counts
     wlDraft: [],
     noteDirty: false,
+    aiStatus: null,
+    wlAiBusy: false,
+    fullAiBusy: false,
+    autoSync: null,
+    wasAutoRunning: false,
+    lastAutoCompletedCount: 0,
+    autoSyncPollTimer: null,
+    activeEventSource: null,
     charts: { turnover: null, sentiment: null, heatmap: null },
   };
 
@@ -87,15 +95,28 @@
     const box = $("integrityBox");
     const miss = info.missing_dates || [];
     const dataOnly = info.data_only_dates || [];
+    const totalPending = new Set([...miss, ...dataOnly]).size;
+
+    const topTaskBtn = $("btnOpenTasks");
+    if (topTaskBtn) {
+      topTaskBtn.textContent = totalPending > 0 ? `⚡ 补齐 / 拉数 (${totalPending})` : "⚡ 补齐 / 拉数";
+    }
+    if ($("syncMissingSummary")) {
+      $("syncMissingSummary").textContent = totalPending > 0
+        ? `检测到 ${miss.length} 天缺行情/报告、${dataOnly.length} 天待补 AI 复盘，点击右侧按钮一键按序全部补齐。`
+        : "最近 20 个交易日的数据、AI 复盘与报告已完整（也可点右侧按钮检查今日盘后）。";
+    }
+
     if (!miss.length && !dataOnly.length) {
       box.classList.add("hidden");
       return;
     }
     const parts = [];
     if (miss.length) parts.push(`<div>缺数据/报告：<b>${miss.slice(0, 4).join(", ")}</b>${miss.length > 4 ? " 等" : ""}</div>`);
-    if (dataOnly.length) parts.push(`<div>待补 AI 点评：<b>${dataOnly.slice(0, 4).join(", ")}</b></div>`);
-    box.innerHTML = `<strong>完整性检查提醒</strong>${parts.join("")}<div style="margin-top:6px;"><button id="btnIntegrityFix" class="mini-btn">去补跑</button></div>`;
+    if (dataOnly.length) parts.push(`<div>待补 AI 复盘：<b>${dataOnly.slice(0, 4).join(", ")}</b>${dataOnly.length > 4 ? " 等" : ""}</div>`);
+    box.innerHTML = `<strong>完整性检查提醒</strong>${parts.join("")}<div class="integrity-actions"><button id="btnIntegritySyncAll" class="btn btn-primary btn-sm">⚡ 一键补齐全部 (${totalPending}天)</button><button id="btnIntegrityFix" class="mini-btn">单日补跑</button></div>`;
     box.classList.remove("hidden");
+    $("btnIntegritySyncAll").onclick = () => startSyncMissing();
     $("btnIntegrityFix").onclick = () => openTasksModal(miss[0] || dataOnly[0]);
   }
 
@@ -188,7 +209,7 @@
     // Banners
     const banners = [];
     if (!hasAna) {
-      banners.push(`<div class="banner banner-info"><span><strong>纯行情数据模式：</strong>当前日期尚未生成 AI 深度点评（<code>${esc(rep.date_iso)}_analysis.json</code>）。</span><button class="btn btn-sm btn-primary" id="btnBannerCopyPrompt">复制 AI 复盘提示词</button></div>`);
+      banners.push(`<div class="banner banner-info"><span><strong>纯行情数据模式：</strong>当前日期尚未生成完整 AI 复盘（<code>${esc(rep.date_iso)}_analysis.json</code>）。</span><div style="display:flex;gap:8px;flex-wrap:wrap;"><button class="btn btn-sm btn-primary" id="btnBannerRunFullAi">✨ 一键 AI 复盘（云端 LLM）</button><button class="btn btn-sm btn-ghost" id="btnBannerCopyPrompt">复制提示词</button></div></div>`);
     }
     if ((dq.warnings || []).length) {
       banners.push(`<div class="banner banner-warn"><span><strong>数据质量提示：</strong>${dq.warnings.map(esc).join("；")}</span></div>`);
@@ -198,11 +219,13 @@
       banners.push(`<div class="banner banner-alert"><span><strong>自选股预警触发：</strong>${wlAlerts.map((w) => `${esc(w.name)}（${esc(w.alert_message)}）`).join("；")}</span></div>`);
     }
     $("bannerZone").innerHTML = banners.join("");
+    const bRunFull = $("btnBannerRunFullAi");
+    if (bRunFull) bRunFull.onclick = () => runFullAiReview(bRunFull);
     const bCopy = $("btnBannerCopyPrompt");
     if (bCopy) bCopy.onclick = () => copyPrompt();
 
     // Hero
-    $("heroDateCn").textContent = rep.date_iso;
+    $("heroDateCn").textContent = ana.ai_engine ? `${rep.date_iso} · ${ana.ai_engine}` : rep.date_iso;
     $("heroHeadline").textContent = ana.market_headline || `纯行情数据看板 · 全A涨跌幅中位数 ${fmtPct(mb.median_pct_chg)}`;
     $("heroStats").innerHTML = `
       <div class="hero-stat"><div class="hero-stat-label">全市场总成交额</div><div class="hero-stat-value">${fmtNum(mb.total_amount_yi)} 亿</div><div class="hero-stat-sub">较前日 ${fmtNum(mb.amount_diff_yi)} 亿</div></div>
@@ -317,6 +340,19 @@
     // Section 6: Watchlist
     const wcMap = Object.fromEntries((ana.watchlist_comments || []).map((x) => [x.symbol, x]));
     const wl = data.watchlist || [];
+    const signalCls = (sig) => {
+      if (!sig) return "badge-signal-neutral";
+      if (sig.includes("偏强") || sig.includes("低吸")) return "badge-signal-bull";
+      if (sig.includes("警戒") || sig.includes("减仓")) return "badge-signal-warn";
+      return "badge-signal-neutral";
+    };
+    const fmtFlow = (wan) => {
+      if (wan === null || wan === undefined || Number.isNaN(Number(wan))) return null;
+      const n = Number(wan);
+      const cls = n >= 0 ? "up-text" : "down-text";
+      const txt = Math.abs(n) >= 10000 ? `${(n / 10000).toFixed(2)}亿` : `${n.toFixed(1)}万`;
+      return `<b class="${cls}">${n >= 0 ? "+" : "-"}${txt.replace("-", "")}</b>`;
+    };
     $("watchlistContainer").innerHTML = wl.length
       ? `<div class="stock-grid">${wl.map((w) => {
           if (!w.matched) return `<div class="callout">未匹配：${esc(w.input)}</div>`;
@@ -325,16 +361,42 @@
           const tpSl = (w.take_profit_price != null || w.stop_loss_price != null)
             ? `<span>${w.take_profit_price != null ? "止盈 " + fmtNum(w.take_profit_price) : ""} ${w.stop_loss_price != null ? "止损 " + fmtNum(w.stop_loss_price) : ""}</span>`
             : "";
+          const mf1dHtml = fmtFlow(w.main_net_flow_wan);
+          const mf5dHtml = fmtFlow(w.main_net_flow_5d_wan);
+          const extraMetrics = [
+            mf1dHtml ? `<span>主力净流 ${mf1dHtml}</span>` : "",
+            mf5dHtml ? `<span>5日主力 ${mf5dHtml}</span>` : "",
+            w.pos_20d_pct != null ? `<span>20日分位 <b>${fmtNum(w.pos_20d_pct, 1)}%</b></span>` : "",
+            w.alpha_vs_median_pct != null ? `<span>超额 <b class="${pctCls(w.alpha_vs_median_pct)}">${fmtPct(w.alpha_vs_median_pct)}</b></span>` : "",
+            w.ma_alignment ? `<span>均线 <b>${esc(w.ma_alignment)}</b></span>` : "",
+            w.lhb ? `<span class="up-text"><b>龙虎榜</b></span>` : "",
+          ].filter(Boolean).join("");
           const alertBox = w.alert_message ? `<div class="${w.alert_status.includes("stop_loss") ? "float-warn" : "alert-tp"}">预警：${esc(w.alert_message)}</div>` : "";
           const floatBox = (w.upcoming_floats || []).length
             ? `<div class="float-warn">解禁提醒：${esc(w.upcoming_floats[0].float_date)} 占比 ${fmtNum(w.upcoming_floats[0].float_ratio_pct)}%</div>`
             : `<div class="float-ok">排雷扫描：未来 60 天无限售股解禁</div>`;
+          const levelsBox = (wc.support_level != null || wc.resistance_level != null)
+            ? `<div class="wl-levels"><span>参考支撑：<b>${wc.support_level != null ? fmtNum(wc.support_level) : "-"}</b></span><span>参考压力：<b>${wc.resistance_level != null ? fmtNum(wc.resistance_level) : "-"}</b></span></div>`
+            : "";
+          const detailBody = (wc.technical_view || wc.capital_view)
+            ? `<div class="wl-ai-sections">
+                ${wc.technical_view ? `<div class="wl-ai-block"><strong>技术量价：</strong>${esc(wc.technical_view)}</div>` : ""}
+                ${wc.capital_view ? `<div class="wl-ai-block"><strong>资金筹码：</strong>${esc(wc.capital_view)}</div>` : ""}
+                ${wc.comment ? `<div class="wl-ai-block"><strong>综合点评：</strong>${esc(wc.comment)}</div>` : ""}
+              </div>`
+            : `<div style="font-size:13px;"><strong>点评：</strong>${esc(wc.comment || "待补充 AI 个股点评")}</div>`;
+          const riskBox = wc.risk_points ? `<div class="wl-ai-risk"><strong>风险提示：</strong>${esc(wc.risk_points)}</div>` : "";
+          const metaLine = (wc.engine || wc.updated_at)
+            ? `<div class="wl-ai-meta"><span>引擎：${esc(wc.engine || "AI 复盘")}</span><span>${esc(wc.updated_at || "")}</span></div>`
+            : "";
           return `
             <div class="stock-card">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
                 <div><strong>${esc(w.name)}</strong> <span class="muted-xs">${esc(w.symbol)}</span></div>
-                <div style="display:flex;align-items:center;gap:6px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <button class="mini-btn btn-jump-intraday" data-code="${esc(w.symbol)}" data-name="${esc(w.name)}" title="切到盘中看分时">📈 看分时</button>
+                  <button class="mini-btn btn-wl-ai-one" data-code="${esc(w.symbol)}" title="单独刷新该股 AI 点评">✨ 点评</button>
+                  ${wc.action_signal ? `<span class="badge ${signalCls(wc.action_signal)}">${esc(wc.action_signal)}</span>` : ""}
                   <span class="badge ${(w.pct_chg || 0) >= 0 ? "badge-up" : "badge-down"}">${esc(wc.status_tag || w.industry)}</span>
                 </div>
               </div>
@@ -344,16 +406,24 @@
                 <span>成交 <b>${fmtNum(w.amount_yi)}亿</b></span>
                 <span>PE <b>${w.pe_ttm ?? "-"}</b></span>
                 <span>MA5/20 <b>${fmtNum(w.ma5)}/${fmtNum(w.ma20)}</b></span>
+                ${extraMetrics}
                 ${pnl} ${tpSl}
               </div>
+              ${levelsBox}
               ${alertBox}
               ${floatBox}
-              <div style="font-size:13px;"><strong>点评：</strong>${esc(wc.comment || "待补充 AI 个股点评")}</div>
-              <div class="stock-risk">建议：${esc(wc.suggestion || w.user_note || "-")}</div>
+              ${detailBody}
+              <div class="stock-risk">操作建议：${esc(wc.suggestion || w.user_note || "-")}</div>
+              ${riskBox}
+              ${metaLine}
             </div>
           `;
         }).join("")}</div>`
       : `<div class="callout">暂无自选股，点击右上角「编辑自选股」快速添加。</div>`;
+
+    document.querySelectorAll(".btn-wl-ai-one").forEach((btn) => {
+      btn.onclick = () => runWatchlistAi([btn.dataset.code], btn);
+    });
 
     // Section 7
     $("prevReviewBox").innerHTML = ana.prev_prediction_review ? `<div class="note-box"><strong>前日预判复盘：</strong>${esc(ana.prev_prediction_review)}</div>` : "";
@@ -632,22 +702,66 @@
   function openTasksModal(targetDate = null, autoRun = false) {
     const d = targetDate || state.currentDate || (state.datesInfo?.today_iso || new Date().toISOString().slice(0, 10));
     $("taskDateInput").value = d;
-    const miss = [...(state.datesInfo?.missing_dates || []), ...(state.datesInfo?.data_only_dates || [])];
-    $("taskMissingChips").innerHTML = miss.slice(0, 8).map((x) => `<button class="mini-btn chip-date" data-date="${esc(x)}">填入 ${esc(x)}</button>`).join("");
+    const miss = state.datesInfo?.missing_dates || [];
+    const dataOnly = state.datesInfo?.data_only_dates || [];
+    const allPending = [...miss, ...dataOnly];
+    $("taskMissingChips").innerHTML = allPending.slice(0, 8).map((x) => `<button class="mini-btn chip-date" data-date="${esc(x)}">填入 ${esc(x)}</button>`).join("");
     $("taskMissingChips").querySelectorAll(".chip-date").forEach((b) => {
       b.onclick = () => { $("taskDateInput").value = b.dataset.date; };
     });
+    if ($("syncMissingSummary")) {
+      const totalPending = new Set(allPending).size;
+      $("syncMissingSummary").textContent = totalPending > 0
+        ? `检测到 ${miss.length} 天缺行情/报告、${dataOnly.length} 天待补 AI 复盘，点击右侧按钮一键按序全部补齐。`
+        : "最近 20 个交易日的数据、AI 复盘与报告已完整（也可点右侧按钮检查今日盘后）。";
+    }
     $("taskLogBox").textContent = "等待执行...";
     $("taskStatusBadge").textContent = "空闲";
     $("modalTasks").classList.remove("hidden");
     if (autoRun) startTask();
   }
 
+  function _attachTaskStream(job_id, onDoneFocusDate = null) {
+    if (state.activeEventSource) {
+      try { state.activeEventSource.close(); } catch (_) {}
+      state.activeEventSource = null;
+    }
+    const es = new EventSource(`/api/tasks/${job_id}/stream`);
+    state.activeEventSource = es;
+    es.onmessage = async (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "log") {
+        const box = $("taskLogBox");
+        box.textContent += msg.line + "\n";
+        box.scrollTop = box.scrollHeight;
+      } else if (msg.type === "status") {
+        es.close();
+        if (state.activeEventSource === es) state.activeEventSource = null;
+        $("btnStartTask").disabled = false;
+        if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = false;
+        $("taskStatusBadge").textContent = msg.status === "done" ? "已完成" : "失败";
+        toast(msg.status === "done" ? "任务执行完成" : `任务失败: ${msg.error || ""}`);
+        await loadDates(false);
+        const targetD = onDoneFocusDate || state.currentDate;
+        if (msg.status === "done" && targetD) await loadReport(targetD);
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      if (state.activeEventSource === es) state.activeEventSource = null;
+      $("btnStartTask").disabled = false;
+      if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = false;
+      $("taskStatusBadge").textContent = "连接中断";
+    };
+  }
+
   async function startTask() {
     const date = $("taskDateInput").value;
     const mode = $("taskModeSelect").value;
     const force = $("taskForceCheck").checked;
+    const ai_mode = $("taskAiModeSelect") ? $("taskAiModeSelect").value : "full";
     $("btnStartTask").disabled = true;
+    if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = true;
     $("taskStatusBadge").textContent = "运行中...";
     $("taskLogBox").textContent = "";
 
@@ -655,33 +769,239 @@
       const { job_id } = await api("/api/tasks/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ date, mode, force }),
+        body: JSON.stringify({ date, mode, force, ai_mode }),
       });
-      const es = new EventSource(`/api/tasks/${job_id}/stream`);
-      es.onmessage = async (ev) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "log") {
-          const box = $("taskLogBox");
-          box.textContent += msg.line + "\n";
-          box.scrollTop = box.scrollHeight;
-        } else if (msg.type === "status") {
-          es.close();
-          $("btnStartTask").disabled = false;
-          $("taskStatusBadge").textContent = msg.status === "done" ? "已完成" : "失败";
-          toast(msg.status === "done" ? "任务执行完成" : `任务失败: ${msg.error || ""}`);
-          await loadDates(false);
-          if (msg.status === "done") await loadReport(date);
-        }
-      };
-      es.onerror = () => {
-        es.close();
-        $("btnStartTask").disabled = false;
-        $("taskStatusBadge").textContent = "连接中断";
-      };
+      _attachTaskStream(job_id, date);
     } catch (e) {
       $("btnStartTask").disabled = false;
+      if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = false;
       $("taskStatusBadge").textContent = "启动失败";
       toast(e.message);
+    }
+  }
+
+  async function startSyncMissing() {
+    if ($("modalTasks").classList.contains("hidden")) {
+      openTasksModal(null, false);
+    }
+    const ai_mode = $("taskAiModeSelect") ? $("taskAiModeSelect").value : "full";
+    $("btnStartTask").disabled = true;
+    if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = true;
+    $("taskStatusBadge").textContent = "批量补齐中...";
+    $("taskLogBox").textContent = "正在扫描缺失交易日并编排补齐队列...\n";
+
+    try {
+      const res = await api("/api/tasks/sync-missing", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ai_mode }),
+      });
+      if (res.status === "up_to_date" || !res.job_id) {
+        $("btnStartTask").disabled = false;
+        if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = false;
+        $("taskStatusBadge").textContent = "已完整";
+        $("taskLogBox").textContent += (res.message || "无需补充。") + "\n";
+        toast(res.message || "数据与复盘已完整");
+        return;
+      }
+      const focusDate = (res.dates && res.dates.length) ? res.dates[res.dates.length - 1] : state.currentDate;
+      _attachTaskStream(res.job_id, focusDate);
+    } catch (e) {
+      $("btnStartTask").disabled = false;
+      if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = false;
+      $("taskStatusBadge").textContent = "启动失败";
+      toast("批量补齐失败：" + e.message);
+    }
+  }
+
+  async function runFullAiReview(triggerBtn = null) {
+    if (!state.currentDate) {
+      toast("请先选择交易日期");
+      return;
+    }
+    if (state.fullAiBusy) {
+      toast("正在生成全市场 AI 复盘，请稍候...");
+      return;
+    }
+    state.fullAiBusy = true;
+    const topBtn = $("btnRunFullAi");
+    const origTop = topBtn ? topBtn.textContent : "";
+    const origTrig = triggerBtn ? triggerBtn.textContent : "";
+    if (topBtn) { topBtn.disabled = true; topBtn.textContent = "⏳ AI 复盘中..."; }
+    if (triggerBtn && triggerBtn !== topBtn) { triggerBtn.disabled = true; triggerBtn.textContent = "⏳ AI 复盘中..."; }
+
+    try {
+      const res = await api(`/api/ai/review/${state.currentDate}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (res.skipped) {
+        toast(`${state.currentDate} 为非交易日，已跳过`);
+      } else {
+        const fb = res.fallback_reason ? `（已降级：${res.fallback_reason}）` : "";
+        toast(`全市场 + 自选股 AI 复盘已生成 · ${res.engine}${fb}`);
+      }
+      await loadDates(false);
+      await loadReport(state.currentDate);
+    } catch (e) {
+      toast("AI 复盘失败：" + e.message);
+    } finally {
+      state.fullAiBusy = false;
+      if (topBtn) { topBtn.disabled = false; topBtn.textContent = origTop; }
+      if (triggerBtn && triggerBtn !== topBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origTrig; }
+    }
+  }
+
+  // Watchlist AI Review & Config
+  async function loadAiStatus() {
+    try {
+      const st = await api("/api/ai/status");
+      state.aiStatus = st;
+      if ($("wlAiEngineBadge")) {
+        $("wlAiEngineBadge").textContent = `AI: ${st.active_engine || "未知"}`;
+      }
+    } catch (_) {
+      if ($("wlAiEngineBadge")) $("wlAiEngineBadge").textContent = "AI: 规则兜底";
+    }
+  }
+
+  async function runWatchlistAi(symbols = null, triggerBtn = null) {
+    if (!state.currentDate) {
+      toast("请先选择交易日期");
+      return;
+    }
+    if (state.wlAiBusy) {
+      toast("正在生成 AI 点评，请稍候...");
+      return;
+    }
+    state.wlAiBusy = true;
+    const allBtn = $("btnRunWlAiAll");
+    const origAllTxt = allBtn ? allBtn.textContent : "";
+    const origTrigTxt = triggerBtn ? triggerBtn.textContent : "";
+    if (allBtn) { allBtn.disabled = true; allBtn.textContent = "⏳ AI 点评中..."; }
+    if (triggerBtn && triggerBtn !== allBtn) { triggerBtn.disabled = true; triggerBtn.textContent = "⏳"; }
+
+    try {
+      const res = await api(`/api/watchlist/ai-review/${state.currentDate}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbols }),
+      });
+      const fb = res.fallback_reason ? `（已降级：${res.fallback_reason}）` : "";
+      toast(`已生成 ${res.count || 0} 只自选股点评 · ${res.engine}${fb}`);
+      await loadDates(false);
+      await loadReport(state.currentDate);
+    } catch (e) {
+      toast("AI 点评失败：" + e.message);
+    } finally {
+      state.wlAiBusy = false;
+      if (allBtn) { allBtn.disabled = false; allBtn.textContent = origAllTxt; }
+      if (triggerBtn && triggerBtn !== allBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origTrigTxt; }
+    }
+  }
+
+  async function openAiConfigModal() {
+    await loadAiStatus();
+    const st = state.aiStatus || {};
+    $("aiProviderSelect").value = st.provider || "auto";
+    $("aiGeminiKeyInput").value = "";
+    $("aiGeminiKeyHint").textContent = st.has_gemini_key ? `（已配 ${st.gemini_key_masked}）` : "（未配置）";
+    $("aiGeminiModelInput").value = st.gemini_model || "gemini-2.5-flash";
+    $("aiGeminiBaseInput").value = st.gemini_base_url || "https://generativelanguage.googleapis.com";
+    $("aiOpenaiKeyInput").value = "";
+    $("aiOpenaiKeyHint").textContent = st.has_openai_key ? `（已配 ${st.openai_key_masked}）` : "（未配置）";
+    $("aiOpenaiBaseInput").value = st.openai_base_url || "https://api.openai.com/v1";
+    $("aiOpenaiModelInput").value = st.openai_model || "gpt-4o-mini";
+    $("aiOllamaBaseInput").value = st.ollama_base_url || "http://127.0.0.1:11434";
+    $("aiOllamaModelInput").value = st.ollama_model || "";
+    $("aiOllamaStatusHint").textContent = st.ollama_online ? `（在线：${(st.ollama_models || []).slice(0, 2).join(", ") || "就绪"}）` : "（离线）";
+    $("aiActiveEngineLabel").textContent = `当前引擎：${st.active_engine || "-"}`;
+    $("modalAiConfig").classList.remove("hidden");
+  }
+
+  async function saveAiConfig() {
+    const payload = {
+      provider: $("aiProviderSelect").value,
+      gemini_model: $("aiGeminiModelInput").value.trim(),
+      gemini_base_url: $("aiGeminiBaseInput").value.trim(),
+      openai_base_url: $("aiOpenaiBaseInput").value.trim(),
+      openai_model: $("aiOpenaiModelInput").value.trim(),
+      ollama_base_url: $("aiOllamaBaseInput").value.trim(),
+      ollama_model: $("aiOllamaModelInput").value.trim(),
+    };
+    const gk = $("aiGeminiKeyInput").value.trim();
+    const ok = $("aiOpenaiKeyInput").value.trim();
+    if (gk) payload.gemini_api_key = gk;
+    if (ok) payload.openai_api_key = ok;
+
+    const st = await api("/api/ai/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.aiStatus = st;
+    if ($("wlAiEngineBadge")) $("wlAiEngineBadge").textContent = `AI: ${st.active_engine || "未知"}`;
+    $("modalAiConfig").classList.add("hidden");
+    toast(`AI 引擎配置已保存（当前：${st.active_engine}）`);
+  }
+
+  // Auto Sync Polling
+  async function pollAutoSyncStatus() {
+    clearTimeout(state.autoSyncPollTimer);
+    let nextMs = 30000;
+    try {
+      const st = await api("/api/tasks/auto-sync/status");
+      state.autoSync = st;
+      if ($("chkAutoSyncEnabled")) {
+        $("chkAutoSyncEnabled").checked = Boolean(st.enabled);
+      }
+
+      const bar = $("autoSyncBar");
+      const barTxt = $("autoSyncBarText");
+      if (st.running) {
+        nextMs = 3000;
+        const p = st.progress || {};
+        const stepStr = p.total ? `（${p.current || 0}/${p.total} · ${p.current_date || "-"} · ${p.phase || "处理中"}）` : "";
+        if (bar && barTxt) {
+          barTxt.textContent = `⚡ 正在后台自动补齐缺失数据与云端 AI 复盘${stepStr}`;
+          bar.classList.remove("hidden");
+        }
+        const completed = st.completed_dates || [];
+        if (completed.length > state.lastAutoCompletedCount) {
+          const newlyDone = completed.slice(state.lastAutoCompletedCount);
+          state.lastAutoCompletedCount = completed.length;
+          await loadDates(false);
+          if (newlyDone.includes(state.currentDate) || !state.currentReport?.has_data) {
+            await loadReport(state.currentDate || newlyDone[newlyDone.length - 1]);
+          }
+        }
+        state.wasAutoRunning = true;
+      } else {
+        if (bar) bar.classList.add("hidden");
+        if (state.wasAutoRunning) {
+          state.wasAutoRunning = false;
+          state.lastAutoCompletedCount = 0;
+          await loadDates(false);
+          if (state.currentDate) await loadReport(state.currentDate);
+          toast("后台自动补齐已完成");
+        }
+      }
+    } catch (_) {
+      nextMs = 30000;
+    }
+    state.autoSyncPollTimer = setTimeout(pollAutoSyncStatus, nextMs);
+  }
+
+  async function viewAutoSyncLog() {
+    const st = state.autoSync;
+    openTasksModal(null, false);
+    if (st && st.running && st.active_job_id) {
+      $("btnStartTask").disabled = true;
+      if ($("btnSyncMissingAll")) $("btnSyncMissingAll").disabled = true;
+      $("taskStatusBadge").textContent = "自动补齐中...";
+      $("taskLogBox").textContent = "";
+      _attachTaskStream(st.active_job_id, state.currentDate);
     }
   }
 
@@ -706,8 +1026,34 @@
     $("btnToggleSidebar").onclick = () => $("sidebar").classList.toggle("hidden");
     $("btnRefreshDates").onclick = () => loadDates(false);
     $("btnCopyPrompt").onclick = copyPrompt;
+    if ($("btnRunFullAi")) $("btnRunFullAi").onclick = () => runFullAiReview($("btnRunFullAi"));
+    if ($("btnSyncMissingAll")) $("btnSyncMissingAll").onclick = startSyncMissing;
+    if ($("btnEmptySyncAll")) $("btnEmptySyncAll").onclick = startSyncMissing;
+    if ($("btnViewAutoSyncLog")) $("btnViewAutoSyncLog").onclick = viewAutoSyncLog;
+    if ($("chkAutoSyncEnabled")) {
+      $("chkAutoSyncEnabled").onchange = async () => {
+        try {
+          const st = await api("/api/tasks/auto-sync/config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: $("chkAutoSyncEnabled").checked }),
+          });
+          state.autoSync = st;
+          toast(st.enabled ? "已开启启动与盘后自动静默补齐" : "已关闭自动静默补齐");
+          if (st.enabled) {
+            clearTimeout(state.autoSyncPollTimer);
+            state.autoSyncPollTimer = setTimeout(pollAutoSyncStatus, 800);
+          }
+        } catch (e) {
+          toast("保存自动补齐设置失败：" + e.message);
+        }
+      };
+    }
     $("btnOpenWatchlist").onclick = openWatchlistModal;
     $("btnEditWlInline").onclick = openWatchlistModal;
+    $("btnRunWlAiAll").onclick = () => runWatchlistAi(null, $("btnRunWlAiAll"));
+    $("wlAiEngineBadge").onclick = openAiConfigModal;
+    $("btnSaveAiConfig").onclick = saveAiConfig;
     $("btnAddWlManual").onclick = () => {
       state.wlDraft.push({ name: "", symbol: "", cost_price: null, position: "", take_profit_price: null, stop_loss_price: null, user_note: "" });
       renderWlTable();
@@ -794,8 +1140,10 @@
       $("btnTheme")?.classList.add("hidden");
     }
     const reqDate = params.get("date");
+    loadAiStatus();
     await loadDates(!reqDate);
     if (reqDate) await loadReport(reqDate);
+    pollAutoSyncStatus();
   }
 
   init().catch((err) => {

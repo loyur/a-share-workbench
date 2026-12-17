@@ -41,15 +41,26 @@ from common import (
     build_ai_review_prompt,
     check_data_integrity,
     get_recommended_workbench_tab,
+    has_full_market_analysis,
+    has_watchlist_ai,
+    load_auto_sync_config,
     parse_watchlist_entries,
+    save_auto_sync_config,
     save_watchlist_entries,
     sync_watchlist_symbol,
 )
+from watchlist_ai import (
+    generate_watchlist_comments,
+    get_ai_engine_status,
+    save_ai_config,
+)
+from ai_review import generate_full_review
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 JOBS_LOCK = threading.Lock()
 JOBS: dict[str, dict[str, Any]] = {}
+ACTIVE_SYNC_JOB_ID: str | None = None
 
 
 def _validate_date(date_iso: str) -> str:
@@ -160,8 +171,52 @@ class WatchlistSyncCodeIn(BaseModel):
 
 class TaskRunIn(BaseModel):
     date: str | None = None
-    mode: str = "fetch_and_render"  # fetch_and_render | backfill_20d | render_only
+    mode: str = "fetch_and_render"  # fetch_and_render | backfill_20d | render_only | ai_only
     force: bool = False
+    ai_mode: str | None = None  # full | watchlist | none
+    run_watchlist_ai: bool | None = None
+
+
+class FullAiReviewIn(BaseModel):
+    provider: str | None = None
+
+
+class SyncMissingIn(BaseModel):
+    include_missing_data: bool = True
+    include_missing_ai: bool = True
+    include_missing_report: bool = True
+    ai_mode: str = "full"  # full | watchlist | none
+    max_days: int = 20
+    backfill_20d_cache: bool = True
+
+
+class AutoSyncConfigIn(BaseModel):
+    enabled: bool | None = None
+    ai_mode: str | None = None
+    interval_minutes: int | None = None
+    after_close_hour: int | None = None
+    after_close_minute: int | None = None
+    max_days: int | None = None
+
+
+class AiConfigUpdateIn(BaseModel):
+    provider: str | None = None
+    gemini_api_key: str | None = None
+    gemini_model: str | None = None
+    gemini_base_url: str | None = None
+    openai_api_key: str | None = None
+    openai_base_url: str | None = None
+    openai_model: str | None = None
+    ollama_base_url: str | None = None
+    ollama_model: str | None = None
+    timeout_sec: int | None = None
+    clear_gemini_key: bool = False
+    clear_openai_key: bool = False
+
+
+class WatchlistAiRunIn(BaseModel):
+    symbols: list[str] | None = None
+    provider: str | None = None
 
 
 class IntradayProcessManager:
@@ -275,7 +330,21 @@ class IntradayProcessManager:
 intraday_mgr = IntradayProcessManager()
 
 
-def _run_job_thread(job_id: str, date_iso: str, mode: str, force: bool) -> None:
+def _resolve_ai_mode(ai_mode: str | None, run_watchlist_ai: bool | None) -> str:
+    if ai_mode in ("full", "watchlist", "none"):
+        return ai_mode
+    if run_watchlist_ai is False:
+        return "none"
+    return "full"
+
+
+def _run_job_thread(
+    job_id: str,
+    date_iso: str,
+    mode: str,
+    force: bool,
+    ai_mode: str = "full",
+) -> None:
     date_compact = date_iso.replace("-", "")
     py = sys.executable
     cmds: list[list[str]] = []
@@ -287,8 +356,14 @@ def _run_job_thread(job_id: str, date_iso: str, mode: str, force: bool) -> None:
         if force:
             fetch_cmd.append("--force")
         cmds.append(fetch_cmd)
+        if ai_mode == "full":
+            cmds.append([py, str(BASE_DIR / "ai_review.py"), "--date", date_iso, "--mode", "full", "--no-render"])
+        elif ai_mode == "watchlist":
+            cmds.append([py, str(BASE_DIR / "watchlist_ai.py"), "--date", date_iso, "--no-render"])
+    elif mode == "ai_only":
+        cmds.append([py, str(BASE_DIR / "ai_review.py"), "--date", date_iso, "--mode", "full", "--no-render"])
 
-    if mode in ("fetch_and_render", "backfill_20d", "render_only"):
+    if mode in ("fetch_and_render", "backfill_20d", "render_only", "ai_only"):
         cmds.append([py, str(BASE_DIR / "render_report.py"), "--date", date_iso, "--no-open"])
 
     def append_log(line: str) -> None:
@@ -328,9 +403,357 @@ def _run_job_thread(job_id: str, date_iso: str, mode: str, force: bool) -> None:
             JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
 
 
-def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
+def _build_sync_missing_plan(
+    body: SyncMissingIn,
+    after_close_hour: int = 16,
+    after_close_minute: int = 15,
+) -> list[dict[str, Any]]:
+    """扫描最近 N 个交易日并按升序生成一键补齐队列"""
+    info = check_data_integrity(body.max_days)
+    plan: list[dict[str, Any]] = []
+    seen_dates: set[str] = set()
+
+    for it in info.get("items") or []:
+        d = it.get("date")
+        st = it.get("status")
+        if not d:
+            continue
+        action = None
+        if st == "missing_all" and body.include_missing_data:
+            action = "fetch_ai_render"
+        elif st == "data_only" and body.include_missing_ai:
+            action = "ai_render"
+        elif st == "missing_report" and body.include_missing_report:
+            action = "render_only"
+        if action:
+            plan.append({"date": d, "status": st, "action": action})
+            seen_dates.add(d)
+
+    now = datetime.datetime.now()
+    today_iso = now.strftime("%Y-%m-%d")
+    if (
+        body.include_missing_data
+        and now.weekday() < 5
+        and (now.hour, now.minute) >= (after_close_hour, after_close_minute)
+        and today_iso not in seen_dates
+        and not (DATA_DIR / f"{today_iso}.json").exists()
+    ):
+        plan.append({"date": today_iso, "status": "missing_all", "action": "fetch_ai_render"})
+
+    plan.sort(key=lambda x: x["date"])
+    return plan
+
+
+def _run_batch_sync_thread(
+    job_id: str,
+    plan_items: list[dict[str, Any]],
+    ai_mode: str,
+    backfill_20d_cache: bool,
+) -> None:
+    global ACTIVE_SYNC_JOB_ID
+    py = sys.executable
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    def append_log(line: str) -> None:
+        with JOBS_LOCK:
+            JOBS[job_id]["logs"].append(line)
+
+    def set_progress(idx: int, d_iso: str, phase: str, ok_c: int, fail_c: int) -> None:
+        with JOBS_LOCK:
+            JOBS[job_id]["progress"] = {
+                "current": idx,
+                "total": len(plan_items),
+                "current_date": d_iso,
+                "phase": phase,
+                "ok_count": ok_c,
+                "fail_count": fail_c,
+            }
+
+    total = len(plan_items)
+    ok_cnt = 0
+    fail_cnt = 0
+    did_backfill = False
+
+    try:
+        for idx, item in enumerate(plan_items, 1):
+            d_iso = item["date"]
+            d_compact = d_iso.replace("-", "")
+            action = item["action"]
+            append_log(f"=== [{idx}/{total}] {d_iso} ({action}) ===")
+
+            steps: list[tuple[str, list[str]]] = []
+            if action == "fetch_ai_render":
+                fetch_cmd = [py, str(BASE_DIR / "fetch_data.py"), "--date", d_compact]
+                if backfill_20d_cache and not did_backfill:
+                    fetch_cmd += ["--backfill-days", "20"]
+                    did_backfill = True
+                steps.append(("拉取行情", fetch_cmd))
+                if ai_mode == "full":
+                    steps.append(("云端AI复盘", [py, str(BASE_DIR / "ai_review.py"), "--date", d_iso, "--mode", "full", "--no-render"]))
+                elif ai_mode == "watchlist":
+                    steps.append(("自选AI点评", [py, str(BASE_DIR / "watchlist_ai.py"), "--date", d_iso, "--no-render"]))
+                steps.append(("渲染报告", [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]))
+            elif action == "ai_render":
+                if ai_mode == "full":
+                    steps.append(("云端AI复盘", [py, str(BASE_DIR / "ai_review.py"), "--date", d_iso, "--mode", "full", "--no-render"]))
+                elif ai_mode == "watchlist":
+                    steps.append(("自选AI点评", [py, str(BASE_DIR / "watchlist_ai.py"), "--date", d_iso, "--no-render"]))
+                steps.append(("渲染报告", [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]))
+            elif action == "render_only":
+                steps.append(("渲染报告", [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]))
+
+            day_ok = True
+            for phase_label, cmd in steps:
+                set_progress(idx, d_iso, phase_label, ok_cnt, fail_cnt)
+                append_log(f"$ {' '.join(cmd)}")
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(BASE_DIR),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                )
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    append_log(raw.rstrip("\r\n"))
+                rc = proc.wait()
+                if rc != 0:
+                    day_ok = False
+                    append_log(f"WARN: {d_iso} 命令退出码 {rc}，继续处理后续日期")
+                    break
+            if day_ok:
+                ok_cnt += 1
+                with JOBS_LOCK:
+                    JOBS[job_id]["completed_dates"].append(d_iso)
+            else:
+                fail_cnt += 1
+            set_progress(idx, d_iso, "完成" if day_ok else "失败", ok_cnt, fail_cnt)
+
+        append_log(f"=== 批量补齐完成：成功 {ok_cnt} 天，失败 {fail_cnt} 天 ===")
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "error" if (ok_cnt == 0 and fail_cnt > 0) else "done"
+            if ok_cnt == 0 and fail_cnt > 0:
+                JOBS[job_id]["error"] = f"全部 {fail_cnt} 天处理失败"
+            JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    except Exception as exc:
+        append_log(f"ERROR: {exc}")
+        with JOBS_LOCK:
+            JOBS[job_id]["status"] = "error"
+            JOBS[job_id]["error"] = str(exc)
+            JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    finally:
+        with JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID == job_id:
+                ACTIVE_SYNC_JOB_ID = None
+
+
+def _start_sync_missing_job(
+    req: SyncMissingIn,
+    trigger: str = "manual",
+    after_close_hour: int = 16,
+    after_close_minute: int = 15,
+) -> dict[str, Any]:
+    """统一去重启动批量补齐任务，防止自动巡检与手动触发撞车"""
+    global ACTIVE_SYNC_JOB_ID
+    ai_mode = _resolve_ai_mode(req.ai_mode, None)
+
+    with JOBS_LOCK:
+        if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS:
+            existing = JOBS[ACTIVE_SYNC_JOB_ID]
+            if existing.get("status") == "running":
+                return {
+                    "job_id": ACTIVE_SYNC_JOB_ID,
+                    "status": "running",
+                    "already_running": True,
+                    "total": (existing.get("progress") or {}).get("total", len(existing.get("dates") or [])),
+                    "dates": list(existing.get("dates") or []),
+                }
+
+    plan = _build_sync_missing_plan(req, after_close_hour=after_close_hour, after_close_minute=after_close_minute)
+    if not plan:
+        return {
+            "job_id": None,
+            "status": "up_to_date",
+            "already_running": False,
+            "total": 0,
+            "dates": [],
+            "message": "最近交易日的数据、AI 复盘与报告均已完整，无需补充。",
+        }
+
+    job_id = uuid.uuid4().hex[:10]
+    dates_list = [x["date"] for x in plan]
+    with JOBS_LOCK:
+        if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
+            existing = JOBS[ACTIVE_SYNC_JOB_ID]
+            return {
+                "job_id": ACTIVE_SYNC_JOB_ID,
+                "status": "running",
+                "already_running": True,
+                "total": (existing.get("progress") or {}).get("total", len(existing.get("dates") or [])),
+                "dates": list(existing.get("dates") or []),
+            }
+        ACTIVE_SYNC_JOB_ID = job_id
+        JOBS[job_id] = {
+            "job_id": job_id,
+            "date_iso": plan[-1]["date"],
+            "mode": "sync_missing",
+            "trigger": trigger,
+            "dates": dates_list,
+            "completed_dates": [],
+            "progress": {
+                "current": 0,
+                "total": len(plan),
+                "current_date": plan[0]["date"],
+                "phase": "准备中",
+                "ok_count": 0,
+                "fail_count": 0,
+            },
+            "status": "running",
+            "logs": [f"[{'自动巡检' if trigger == 'auto' else '手动一键'}] 待补齐日期共 {len(plan)} 天：{', '.join(dates_list)}"],
+            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "finished_at": None,
+            "error": None,
+        }
+    t = threading.Thread(
+        target=_run_batch_sync_thread,
+        args=(job_id, plan, ai_mode, req.backfill_20d_cache),
+        daemon=True,
+    )
+    t.start()
+    return {
+        "job_id": job_id,
+        "status": "running",
+        "already_running": False,
+        "total": len(plan),
+        "dates": dates_list,
+    }
+
+
+class AutoSyncScheduler:
+    """工作台后台静默巡检与自动补齐调度器"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_check_at: str | None = None
+        self.last_result: str = "尚未检查"
+        self._last_fail_ts: float = 0.0
+        self._last_fail_job_id: str | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._wake_event.clear()
+            self._thread = threading.Thread(target=self._loop, name="AutoSyncScheduler", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+
+    def trigger_now(self) -> None:
+        self._wake_event.set()
+
+    def _loop(self) -> None:
+        # 启动后稍等 2 秒让窗口和接口先就绪
+        if self._stop_event.wait(2.0):
+            return
+        while not self._stop_event.is_set():
+            cfg = load_auto_sync_config()
+            if cfg.get("enabled", True):
+                try:
+                    self.run_once(trigger="auto")
+                except Exception as exc:
+                    self.last_result = f"巡检异常: {exc}"
+            else:
+                self.last_result = "自动补齐已关闭"
+
+            wait_sec = max(5, int(cfg.get("interval_minutes") or 15)) * 60
+            woken = self._wake_event.wait(timeout=wait_sec)
+            if woken:
+                self._wake_event.clear()
+
+    def run_once(self, trigger: str = "auto") -> dict[str, Any]:
+        cfg = load_auto_sync_config()
+        self.last_check_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if not cfg.get("enabled", True) and trigger == "auto":
+            self.last_result = "自动补齐已关闭"
+            return {"status": "disabled"}
+
+        with JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
+                self.last_result = "后台补齐任务运行中"
+                return {"status": "running", "job_id": ACTIVE_SYNC_JOB_ID, "already_running": True}
+            # 检查最近一次失败冷却（10 分钟）
+            if self._last_fail_job_id and self._last_fail_job_id in JOBS:
+                if JOBS[self._last_fail_job_id].get("status") == "error" and (time.monotonic() - self._last_fail_ts < 600.0):
+                    self.last_result = "上次补齐失败，冷却中（10分钟后重试）"
+                    return {"status": "cooldown"}
+
+        req = SyncMissingIn(
+            ai_mode=str(cfg.get("ai_mode") or "full"),
+            max_days=int(cfg.get("max_days") or 20),
+        )
+        res = _start_sync_missing_job(
+            req,
+            trigger=trigger,
+            after_close_hour=int(cfg.get("after_close_hour") or 16),
+            after_close_minute=int(cfg.get("after_close_minute") or 15),
+        )
+        if res.get("status") == "up_to_date":
+            self.last_result = "已完整，无需补齐"
+        elif res.get("already_running"):
+            self.last_result = "后台补齐任务运行中"
+        else:
+            self.last_result = f"已自动启动补齐 {res.get('total', 0)} 天"
+            self._last_fail_job_id = res.get("job_id")
+            self._last_fail_ts = time.monotonic()
+        return res
+
+    def status(self) -> dict[str, Any]:
+        cfg = load_auto_sync_config()
+        active_job = None
+        active_id = None
+        with JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS:
+                j = JOBS[ACTIVE_SYNC_JOB_ID]
+                if j.get("status") == "running":
+                    active_id = ACTIVE_SYNC_JOB_ID
+                    active_job = {
+                        "progress": dict(j.get("progress") or {}),
+                        "completed_dates": list(j.get("completed_dates") or []),
+                        "dates": list(j.get("dates") or []),
+                        "trigger": j.get("trigger", "manual"),
+                    }
+        return {
+            **cfg,
+            "running": active_job is not None,
+            "active_job_id": active_id,
+            "progress": (active_job or {}).get("progress"),
+            "completed_dates": (active_job or {}).get("completed_dates", []),
+            "dates": (active_job or {}).get("dates", []),
+            "trigger": (active_job or {}).get("trigger"),
+            "last_check_at": self.last_check_at,
+            "last_result": self.last_result,
+        }
+
+
+auto_sync_mgr = AutoSyncScheduler()
+
+
+def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bool = False) -> FastAPI:
     app = FastAPI(title="A股全天候工作台 API", version="2.1.0")
     app.state.on_focus = on_focus
+    if enable_auto_sync and os.environ.get("ASHARE_DISABLE_AUTO_SYNC") != "1":
+        auto_sync_mgr.start()
 
     app.add_middleware(
         CORSMiddleware,
@@ -396,7 +819,8 @@ def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
         return {
             "date_iso": date_iso,
             "has_data": data_obj is not None,
-            "has_analysis": ana_obj is not None,
+            "has_analysis": has_full_market_analysis(ana_obj),
+            "has_watchlist_ai": has_watchlist_ai(ana_obj),
             "data": data_obj,
             "analysis": ana_obj,
             "note": note_txt,
@@ -436,6 +860,23 @@ def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
                 blob = f"{s.get('name', '')} {s.get('symbol', '')} {s.get('logic', '')}"
                 if kw in blob.lower():
                     results.append({"date": d_iso, "source": "潜力精选", "title": f"{s.get('name')} ({s.get('symbol')})", "snippet": (s.get("logic") or "")[:90]})
+
+            for wc in ana_obj.get("watchlist_comments", []):
+                blob = " ".join(
+                    str(wc.get(k) or "")
+                    for k in ("name", "symbol", "status_tag", "action_signal", "technical_view", "capital_view", "comment", "suggestion")
+                )
+                if kw in blob.lower():
+                    nm = wc.get("name") or wc.get("symbol") or ""
+                    sig = wc.get("action_signal") or wc.get("status_tag") or ""
+                    results.append(
+                        {
+                            "date": d_iso,
+                            "source": "自选点评",
+                            "title": f"{nm} ({wc.get('symbol', '')}) · {sig}".strip(" ·"),
+                            "snippet": (wc.get("comment") or wc.get("suggestion") or "")[:90],
+                        }
+                    )
 
             for c in data_obj.get("concepts_top10", []):
                 blob = f"{c.get('name', '')} {c.get('leading', '')}"
@@ -541,6 +982,45 @@ def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @app.get("/api/ai/status")
+    def get_ai_status():
+        return get_ai_engine_status(probe_local=True)
+
+    @app.put("/api/ai/config")
+    def update_ai_config(body: AiConfigUpdateIn):
+        return save_ai_config(body.model_dump(exclude_none=True))
+
+    @app.post("/api/ai/review/{date_iso}")
+    def run_full_ai_review_api(date_iso: str, body: FullAiReviewIn | None = None):
+        _validate_date(date_iso)
+        req = body or FullAiReviewIn()
+        try:
+            return generate_full_review(
+                date_iso=date_iso,
+                provider_override=req.provider,
+                rerender=True,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"AI 复盘失败: {exc}")
+
+    @app.post("/api/watchlist/ai-review/{date_iso}")
+    def run_watchlist_ai_review(date_iso: str, body: WatchlistAiRunIn | None = None):
+        _validate_date(date_iso)
+        req = body or WatchlistAiRunIn()
+        try:
+            return generate_watchlist_comments(
+                date_iso=date_iso,
+                symbols=req.symbols,
+                provider_override=req.provider,
+                rerender=True,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"自选股 AI 点评失败: {exc}")
+
     @app.get("/api/notes/{date_iso}")
     def get_note(date_iso: str):
         _validate_date(date_iso)
@@ -571,9 +1051,10 @@ def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
     def run_task(body: TaskRunIn):
         date_iso = body.date or datetime.datetime.now().strftime("%Y-%m-%d")
         _validate_date(date_iso)
-        if body.mode not in ("fetch_and_render", "backfill_20d", "render_only"):
+        if body.mode not in ("fetch_and_render", "backfill_20d", "render_only", "ai_only"):
             raise HTTPException(status_code=400, detail="不支持的任务模式")
 
+        ai_mode = _resolve_ai_mode(body.ai_mode, body.run_watchlist_ai)
         job_id = uuid.uuid4().hex[:10]
         with JOBS_LOCK:
             JOBS[job_id] = {
@@ -586,9 +1067,35 @@ def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
                 "finished_at": None,
                 "error": None,
             }
-        t = threading.Thread(target=_run_job_thread, args=(job_id, date_iso, body.mode, body.force), daemon=True)
+        t = threading.Thread(
+            target=_run_job_thread,
+            args=(job_id, date_iso, body.mode, body.force, ai_mode),
+            daemon=True,
+        )
         t.start()
         return {"job_id": job_id, "status": "running"}
+
+    @app.post("/api/tasks/sync-missing")
+    def sync_missing_tasks(body: SyncMissingIn | None = None):
+        req = body or SyncMissingIn()
+        cfg = load_auto_sync_config()
+        return _start_sync_missing_job(
+            req,
+            trigger="manual",
+            after_close_hour=int(cfg.get("after_close_hour") or 16),
+            after_close_minute=int(cfg.get("after_close_minute") or 15),
+        )
+
+    @app.get("/api/tasks/auto-sync/status")
+    def get_auto_sync_status():
+        return auto_sync_mgr.status()
+
+    @app.put("/api/tasks/auto-sync/config")
+    def update_auto_sync_config(body: AutoSyncConfigIn):
+        saved = save_auto_sync_config(body.model_dump(exclude_none=True))
+        if saved.get("enabled"):
+            auto_sync_mgr.trigger_now()
+        return auto_sync_mgr.status()
 
     @app.get("/api/tasks/{job_id}")
     def get_task(job_id: str):
@@ -637,6 +1144,22 @@ def create_app(on_focus: Callable[..., None] | None = None) -> FastAPI:
 
 
 if __name__ == "__main__":
+    import argparse
     import uvicorn
 
-    uvicorn.run(create_app(), host="127.0.0.1", port=8765)
+    parser = argparse.ArgumentParser(description="A股全天候工作台后端服务")
+    parser.add_argument("--sync-now", action="store_true", help="立即执行一次自动补齐后退出")
+    args, _ = parser.parse_known_args()
+    if args.sync_now:
+        res = auto_sync_mgr.run_once(trigger="cli")
+        jid = res.get("job_id")
+        if jid:
+            while True:
+                with JOBS_LOCK:
+                    st = JOBS.get(jid, {}).get("status")
+                if st in ("done", "error"):
+                    break
+                time.sleep(0.5)
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        uvicorn.run(create_app(enable_auto_sync=True), host="127.0.0.1", port=8765)
