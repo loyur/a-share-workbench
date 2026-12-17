@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -292,6 +293,36 @@ def save_watchlist_entries(items: list[dict[str, Any]], path: Path = WATCHLIST_P
     path.write_text(content, encoding="utf-8")
 
 
+_CACHE_LOCK = threading.Lock()
+_TRADE_CAL_CACHE: dict[str, tuple[tuple[bool, int, int], dict[str, Any] | None]] = {}
+_DAY_SUMMARY_CACHE: dict[
+    tuple[str, str, str, str],
+    tuple[tuple[tuple[bool, int, int], ...], dict[str, Any]],
+] = {}
+
+
+def _file_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+def _load_trade_cal_cached() -> dict[str, Any] | None:
+    cal_path = CACHE_DIR / "trade_cal.json"
+    key = str(cal_path)
+    sig = _file_sig(cal_path)
+    with _CACHE_LOCK:
+        cached = _TRADE_CAL_CACHE.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
+    obj = _load_json_safe(cal_path) if sig[0] else None
+    with _CACHE_LOCK:
+        _TRADE_CAL_CACHE[key] = (sig, obj)
+    return obj
+
+
 def _load_json_safe(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
@@ -390,7 +421,7 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
     today_iso = now.strftime("%Y-%m-%d")
     after_close = now.hour >= 16
 
-    cal_cache = _load_json_safe(CACHE_DIR / "trade_cal.json")
+    cal_cache = _load_trade_cal_cached()
     open_dates_iso: list[str] = []
     if cal_cache and isinstance(cal_cache.get("rows"), list):
         for r in cal_cache["rows"]:
@@ -422,16 +453,66 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
         html_path = REPORTS_DIR / f"{d_iso}.html"
         note_path = NOTES_DIR / f"{d_iso}.md"
 
-        has_data = data_path.exists()
-        ana_obj = _load_json_safe(ana_path) if ana_path.exists() else None
-        has_analysis = has_full_market_analysis(ana_obj)
-        has_wl_ai = has_watchlist_ai(ana_obj)
-        has_html = html_path.exists()
-        has_note = note_path.exists() and bool(note_path.read_text(encoding="utf-8").strip())
+        cache_key = (str(data_path), str(ana_path), str(html_path), str(note_path))
+        sig_tuple = (_file_sig(data_path), _file_sig(ana_path), _file_sig(html_path), _file_sig(note_path))
+        with _CACHE_LOCK:
+            cached = _DAY_SUMMARY_CACHE.get(cache_key)
+            summary = cached[1] if (cached and cached[0] == sig_tuple) else None
 
-        data_obj = _load_json_safe(data_path) if has_data else None
-        if data_obj is not None and data_obj.get("is_trading_day") is False:
+        if summary is None:
+            has_data = sig_tuple[0][0]
+            ana_obj = _load_json_safe(ana_path) if sig_tuple[1][0] else None
+            has_analysis = has_full_market_analysis(ana_obj)
+            has_wl_ai = has_watchlist_ai(ana_obj)
+            has_html = sig_tuple[2][0]
+            has_note = False
+            if sig_tuple[3][0] and sig_tuple[3][2] > 0:
+                try:
+                    has_note = bool(note_path.read_text(encoding="utf-8").strip())
+                except Exception:
+                    has_note = False
+
+            data_obj = _load_json_safe(data_path) if has_data else None
+            is_non_trading = data_obj is not None and data_obj.get("is_trading_day") is False
+            dq = (data_obj or {}).get("data_quality") or {}
+            dq_status = dq.get("status", "ok")
+            mb = (data_obj or {}).get("market_breadth") or {}
+            wl = (data_obj or {}).get("watchlist") or []
+            alert_cnt = sum(
+                1
+                for w in wl
+                if w.get("alert_status") in ("take_profit_hit", "stop_loss_hit", "near_take_profit", "near_stop_loss")
+            )
+            summary = {
+                "is_non_trading": is_non_trading,
+                "has_data": has_data,
+                "has_analysis": has_analysis,
+                "has_wl_ai": has_wl_ai,
+                "has_html": has_html,
+                "has_note": has_note,
+                "headline": (ana_obj or {}).get("market_headline", ""),
+                "sentiment_phase": (ana_obj or {}).get("sentiment_phase", ""),
+                "total_amount_yi": mb.get("total_amount_yi"),
+                "median_pct_chg": mb.get("median_pct_chg"),
+                "up_count": mb.get("up_count"),
+                "down_count": mb.get("down_count"),
+                "dq_status": dq_status,
+                "alert_cnt": alert_cnt,
+            }
+            with _CACHE_LOCK:
+                if len(_DAY_SUMMARY_CACHE) > 400:
+                    _DAY_SUMMARY_CACHE.clear()
+                _DAY_SUMMARY_CACHE[cache_key] = (sig_tuple, summary)
+
+        if summary["is_non_trading"]:
             continue
+
+        has_data = summary["has_data"]
+        has_analysis = summary["has_analysis"]
+        has_wl_ai = summary["has_wl_ai"]
+        has_html = summary["has_html"]
+        has_note = summary["has_note"]
+        dq_status = summary["dq_status"]
 
         if has_data and has_analysis and has_html:
             status = "complete"
@@ -447,14 +528,8 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
             if d_iso in recent_set:
                 missing_dates.append(d_iso)
 
-        dq = (data_obj or {}).get("data_quality") or {}
-        dq_status = dq.get("status", "ok")
         if dq_status == "degraded":
             degraded_dates.append(d_iso)
-
-        mb = (data_obj or {}).get("market_breadth") or {}
-        wl = (data_obj or {}).get("watchlist") or []
-        alert_cnt = sum(1 for w in wl if w.get("alert_status") in ("take_profit_hit", "stop_loss_hit", "near_take_profit", "near_stop_loss"))
 
         items.append(
             {
@@ -465,14 +540,14 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
                 "has_watchlist_ai": has_wl_ai,
                 "has_html": has_html,
                 "has_note": has_note,
-                "headline": (ana_obj or {}).get("market_headline", ""),
-                "sentiment_phase": (ana_obj or {}).get("sentiment_phase", ""),
-                "total_amount_yi": mb.get("total_amount_yi"),
-                "median_pct_chg": mb.get("median_pct_chg"),
-                "up_count": mb.get("up_count"),
-                "down_count": mb.get("down_count"),
+                "headline": summary["headline"],
+                "sentiment_phase": summary["sentiment_phase"],
+                "total_amount_yi": summary["total_amount_yi"],
+                "median_pct_chg": summary["median_pct_chg"],
+                "up_count": summary["up_count"],
+                "down_count": summary["down_count"],
                 "data_quality_status": dq_status,
-                "alert_count": alert_cnt,
+                "alert_count": summary["alert_cnt"],
             }
         )
 
@@ -505,12 +580,12 @@ def build_ai_review_prompt(date_iso: str) -> str:
         f"   - `major_news`（6-8 条，含 category/impact/title/summary/market_impact）\n"
         f"   - `index_forecasts`（6 大核心指数，含 name/stance/comment）\n"
         f"   - `monthly_top3_themes`（3 个对象，含 name/tag/logic/strategy）\n"
-        f"   - `potential_stocks`（5 只分层潜力股：2 只短线情绪高弹性 + 3 只机构趋势中军，精确保留 close/pct_chg/amount_yi/total_mv_yi/pe_ttm/turnover_rate，含 logic/risk）\n"
-        f"   - `watchlist_comments`（必须逐只覆盖 `watchlist` 中所有已匹配股票，每只含 symbol/name/action_signal（偏强持有|持有观察|逢高减仓|低吸试错|警戒防守|观望等待）/status_tag/support_level/resistance_level/technical_view/capital_view/comment/suggestion/risk_points）\n"
+        f"   - `potential_stocks`（5 只分层潜力股：2 只短线情绪高弹性 + 3 只机构趋势中军，精确保留 close/pct_chg/amount_yi/total_mv_yi/pe_ttm/turnover_rate，含 logic/technical_analysis/trend_prob(up/sideways/down 三个整数且之和严格等于 100)/trend_note；不输出操作建议与风险提示）\n"
+        f"   - `watchlist_comments`（必须逐只覆盖 `watchlist` 中所有已匹配股票，每只含 symbol/name/status_tag/support_level/resistance_level/technical_analysis/trend_prob(up/sideways/down 三个整数且之和严格等于 100)/trend_note；严禁输出操作建议或风险提示）\n"
         f"   - `tomorrow_events`（次日重点关注事件数组）\n"
         f"4. 写完后运行命令重新渲染并同步工作台：\n"
         f"   python {render_script} --date {date_iso}\n"
-        f"5. 完成后在对话中输出精炼核心复盘摘要（含每只自选股的核心结论与操作计划）并提示在「A股全天候工作台」查看，无需附带静态 HTML/Markdown 文件链接。\n"
+        f"5. 完成后在对话中输出精炼核心复盘摘要（含每只自选股的技术分析与预期走势概率）并提示在「A股全天候工作台」查看，无需附带静态 HTML/Markdown 文件链接。\n"
     )
 
 
@@ -521,7 +596,7 @@ def get_recommended_workbench_tab(now: datetime.datetime | None = None) -> dict[
     """
     now = now or datetime.datetime.now()
     today_str = now.strftime("%Y%m%d")
-    cal_cache = _load_json_safe(CACHE_DIR / "trade_cal.json")
+    cal_cache = _load_trade_cal_cached()
 
     is_trading_day = now.weekday() < 5
     if cal_cache and isinstance(cal_cache.get("rows"), list):

@@ -175,6 +175,62 @@ def update_picks_history(date_iso: str, picks: list[dict[str, Any]]):
     PICKS_HISTORY_PATH.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _normalize_prob_dict(tp: Any) -> dict[str, int] | None:
+    if not isinstance(tp, dict):
+        return None
+    try:
+        u = float(tp.get("up", tp.get("rise", tp.get("bull"))))
+        f = float(tp.get("sideways", tp.get("flat", tp.get("oscillate", tp.get("neutral")))))
+        d = float(tp.get("down", tp.get("fall", tp.get("bear"))))
+    except Exception:
+        return None
+    total = u + f + d
+    if total <= 0:
+        return None
+    up = max(0, int(round(u / total * 100.0)))
+    down = max(0, int(round(d / total * 100.0)))
+    sideways = max(0, 100 - up - down)
+    return {"up": up, "sideways": sideways, "down": down}
+
+
+def _prob_badge_html(tp: Any) -> str:
+    p = _normalize_prob_dict(tp)
+    if not p:
+        return ""
+    if p["up"] >= p["sideways"] and p["up"] >= p["down"]:
+        return f'<span class="badge badge-up">看涨 {p["up"]}%</span> '
+    if p["sideways"] >= p["up"] and p["sideways"] >= p["down"]:
+        return f'<span class="badge badge-blue">震荡 {p["sideways"]}%</span> '
+    return f'<span class="badge badge-down">看跌 {p["down"]}%</span> '
+
+
+def _trend_prob_html(tp: Any, note: Any = "") -> str:
+    p = _normalize_prob_dict(tp)
+    if not p:
+        return '<div class="trend-prob-box"><div class="prob-head"><span class="prob-title">预期走势概率（3-5日）</span><span class="muted-xs">待刷新 AI 技术分析</span></div></div>'
+    note_html = f'<div class="prob-note">{esc(note)}</div>' if note else ""
+    return (
+        f'<div class="trend-prob-box">'
+        f'<div class="prob-head"><span class="prob-title">预期走势概率（3-5日）</span>'
+        f'<span class="prob-labels"><span class="prob-up-txt">上涨 {p["up"]}%</span>'
+        f'<span class="prob-flat-txt">震荡 {p["sideways"]}%</span>'
+        f'<span class="prob-down-txt">下跌 {p["down"]}%</span></span></div>'
+        f'<div class="prob-bar" aria-label="预期走势概率条">'
+        f'<div class="prob-seg-up" style="width:{p["up"]}%"></div>'
+        f'<div class="prob-seg-flat" style="width:{p["sideways"]}%"></div>'
+        f'<div class="prob-seg-down" style="width:{p["down"]}%"></div>'
+        f'</div>{note_html}</div>'
+    )
+
+
+def _resolve_tech_text(item: dict[str, Any], fallback: str = "待补充技术分析") -> str:
+    if item.get("technical_analysis"):
+        return str(item["technical_analysis"])
+    parts = [str(item.get(k) or "").strip() for k in ("technical_view", "capital_view", "comment")]
+    merged = " ".join(p for p in parts if p)
+    return merged or fallback
+
+
 def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bool = True) -> str:
     date_iso = data["trade_date_iso"]
     dt = datetime.datetime.strptime(date_iso, "%Y-%m-%d")
@@ -324,7 +380,7 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
             <div class="stock-card">
               <div class="stock-head">
                 <div><span class="stock-name">{esc(s.get('name'))}</span><span class="stock-code">{esc(s.get('symbol'))}</span></div>
-                <span class="badge {b_cls}">{esc(tier)}</span>
+                <div>{_prob_badge_html(s.get('trend_prob'))}<span class="badge {b_cls}">{esc(tier)}</span></div>
               </div>
               <div class="stock-metrics">
                 <span>收盘 <strong>{fmt_num(s.get('close'))}</strong></span>
@@ -335,7 +391,8 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 <span>{esc(tr_str)}</span>
               </div>
               <div class="stock-body"><strong>入选逻辑：</strong>{esc(s.get('logic'))}</div>
-              <div class="stock-risk">风险提示：{esc(s.get('risk'))}</div>
+              <div class="stock-tech"><strong>技术分析：</strong>{esc(_resolve_tech_text(s, '待刷新技术面拆解'))}</div>
+              {_trend_prob_html(s.get('trend_prob'), s.get('trend_note'))}
             </div>"""
             )
         pot_html = f'<div class="stock-grid">{"".join(stock_cards)}</div>'
@@ -412,11 +469,7 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 extra_m.append('<span class="up-text"><strong>龙虎榜</strong></span>')
             extra_metrics_html = "\n            ".join(extra_m)
 
-            sig = wc.get("action_signal")
-            sig_badge = ""
-            if sig:
-                s_cls = "badge-up" if ("偏强" in sig or "低吸" in sig) else ("badge-gold" if ("警戒" in sig or "减仓" in sig) else "badge-blue")
-                sig_badge = f'<span class="badge {s_cls}">{esc(sig)}</span> '
+            prob_badge = _prob_badge_html(wc.get("trend_prob"))
 
             levels_html = ""
             if wc.get("support_level") is not None or wc.get("resistance_level") is not None:
@@ -424,19 +477,9 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 res_s = fmt_num(wc.get("resistance_level")) if wc.get("resistance_level") is not None else "-"
                 levels_html = f'<div class="wl-levels"><span>参考支撑：<strong>{sup_s}</strong></span><span>参考压力：<strong>{res_s}</strong></span></div>'
 
-            if wc.get("technical_view") or wc.get("capital_view"):
-                parts_body = []
-                if wc.get("technical_view"):
-                    parts_body.append(f'<div><strong>技术量价：</strong>{esc(wc.get("technical_view"))}</div>')
-                if wc.get("capital_view"):
-                    parts_body.append(f'<div><strong>资金筹码：</strong>{esc(wc.get("capital_view"))}</div>')
-                if wc.get("comment"):
-                    parts_body.append(f'<div><strong>综合点评：</strong>{esc(wc.get("comment"))}</div>')
-                body_html = f'<div class="stock-body wl-ai-sections">{"".join(parts_body)}</div>'
-            else:
-                body_html = f'<div class="stock-body"><strong>技术与基本面：</strong>{esc(wc.get("comment") or "待补充 AI 个股点评")}</div>'
-
-            risk_html = f'<div class="float-warn"><strong>风险提示：</strong>{esc(wc.get("risk_points"))}</div>' if wc.get("risk_points") else ""
+            tech_html = f'<div class="stock-tech"><strong>技术分析：</strong>{esc(_resolve_tech_text(wc, "待补充 AI 技术分析"))}</div>'
+            user_note_html = f'<div class="wl-user-note">备注：{esc(w.get("user_note"))}</div>' if w.get("user_note") else ""
+            prob_html = _trend_prob_html(wc.get("trend_prob"), wc.get("trend_note"))
             meta_html = (
                 f'<div class="muted-xs" style="display:flex;justify-content:space-between;"><span>引擎：{esc(wc.get("engine") or "AI 复盘")}</span><span>{esc(wc.get("updated_at") or "")}</span></div>'
                 if (wc.get("engine") or wc.get("updated_at"))
@@ -448,7 +491,7 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
         <div class="stock-card">
           <div class="stock-head">
             <div><span class="stock-name">{esc(w.get('name'))}</span><span class="stock-code">{esc(sym)}</span></div>
-            <div>{sig_badge}<span class="badge {b_cls}">{esc(wc.get('status_tag') or w.get('industry'))}</span></div>
+            <div>{prob_badge}<span class="badge {b_cls}">{esc(wc.get('status_tag') or w.get('industry'))}</span></div>
           </div>
           <div class="stock-metrics">
             <span>收盘 <strong>{fmt_num(w.get('close'))}</strong></span>
@@ -466,9 +509,9 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
           {levels_html}
           {alert_html}
           {float_warn}
-          {body_html}
-          <div class="stock-risk">操作建议：{esc(wc.get('suggestion') or w.get('user_note') or '-')}</div>
-          {risk_html}
+          {tech_html}
+          {user_note_html}
+          {prob_html}
           {meta_html}
         </div>"""
             )
@@ -658,6 +701,20 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
     .stock-metrics {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-muted); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-variant-numeric: tabular-nums; }}
     .stock-body {{ font-size: 13.5px; }}
     .stock-risk {{ font-size: 12.5px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 7px 10px; margin-top: auto; }}
+    .stock-tech {{ font-size: 13px; line-height: 1.55; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }}
+    .trend-prob-box {{ margin-top: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }}
+    .prob-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }}
+    .prob-title {{ font-weight: 700; color: var(--text); }}
+    .prob-labels {{ display: flex; gap: 8px; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 12px; }}
+    .prob-up-txt {{ color: var(--up); }}
+    .prob-flat-txt {{ color: var(--accent); }}
+    .prob-down-txt {{ color: var(--down); }}
+    .prob-bar {{ display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: var(--surface-alt); border: 1px solid var(--border); }}
+    .prob-seg-up {{ background: var(--up); }}
+    .prob-seg-flat {{ background: var(--accent); }}
+    .prob-seg-down {{ background: var(--down); }}
+    .prob-note {{ font-size: 12px; color: var(--text-muted); line-height: 1.45; }}
+    .wl-user-note {{ font-size: 12px; color: var(--text-muted); background: var(--surface); border-left: 3px solid var(--accent); padding: 4px 9px; border-radius: 0 6px 6px 0; }}
     .wl-levels {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); background: var(--surface); border: 1px dashed var(--border); border-radius: 7px; padding: 5px 9px; font-variant-numeric: tabular-nums; }}
     .wl-ai-sections {{ display: flex; flex-direction: column; gap: 4px; }}
     .float-ok {{ font-size: 12px; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 7px; padding: 5px 9px; }}
@@ -921,13 +978,17 @@ def render_markdown(data: dict[str, Any], analysis: dict[str, Any], has_analysis
     ]
     if analysis.get("potential_stocks"):
         lines += [
-            "| 股票 | 代码 | 分层 | 收盘 | 涨跌幅 | 成交额 | 总市值 / PE | 核心逻辑 | 风险点 |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
+            "| 股票 | 代码 | 分层 | 收盘 | 涨跌幅 | 成交额 | 总市值 / PE | 核心逻辑 | 技术分析 | 预期走势概率 |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- | :--- |",
         ]
         for s in analysis.get("potential_stocks", []):
+            p = _normalize_prob_dict(s.get("trend_prob"))
+            prob_txt = f"涨{p['up']}% / 震{p['sideways']}% / 跌{p['down']}%" if p else "-"
+            if p and s.get("trend_note"):
+                prob_txt = f"{prob_txt}（{s['trend_note']}）"
             lines.append(
                 f"| **{s.get('name')}** | `{s.get('symbol')}` | {s.get('tier','')} | {fmt_num(s.get('close'))} | {fmt_pct(s.get('pct_chg'))} | "
-                f"{fmt_num(s.get('amount_yi'))}亿 | {fmt_num(s.get('total_mv_yi'),1)}亿 / {s.get('pe_ttm','-')} | {s.get('logic','')} | {s.get('risk','')} |"
+                f"{fmt_num(s.get('amount_yi'))}亿 | {fmt_num(s.get('total_mv_yi'),1)}亿 / {s.get('pe_ttm','-')} | {s.get('logic','')} | {_resolve_tech_text(s, '-')} | {prob_txt} |"
             )
     else:
         lines.append("- 待补充 AI 精选个股分析。")
@@ -942,17 +1003,19 @@ def render_markdown(data: dict[str, Any], analysis: dict[str, Any], has_analysis
         pnl_part = f"｜成本 {fmt_num(w['cost_price'])}，浮盈 {fmt_pct(w['pnl_pct'])}" if w.get("cost_price") is not None else ""
         mf_part = f"｜主力净流 {w['main_net_flow_wan']:+.1f}万" if w.get("main_net_flow_wan") is not None else ""
         alert_part = f"｜**预警：{w['alert_message']}**" if w.get("alert_message") else ""
-        sig_part = f"[{wc['action_signal']}] " if wc.get("action_signal") else ""
+        tag_part = f"[{wc['status_tag']}] " if wc.get("status_tag") else ""
         lvl_part = (
             f" 支撑 {fmt_num(wc.get('support_level'))} / 压力 {fmt_num(wc.get('resistance_level'))}。"
             if (wc.get("support_level") is not None or wc.get("resistance_level") is not None)
             else ""
         )
-        detail_parts = [wc.get("technical_view", ""), wc.get("capital_view", ""), wc.get("comment", "")]
-        detail_txt = " ".join(p for p in detail_parts if p)
-        risk_part = f" **风险**：{wc['risk_points']}" if wc.get("risk_points") else ""
+        tech_txt = _resolve_tech_text(wc, "待补充技术分析")
+        p = _normalize_prob_dict(wc.get("trend_prob"))
+        prob_part = f" **预期走势概率**：上涨 {p['up']}% / 震荡 {p['sideways']}% / 下跌 {p['down']}%" if p else ""
+        if p and wc.get("trend_note"):
+            prob_part += f"（{wc['trend_note']}）"
         lines.append(
-            f"- {sig_part}**{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{mf_part}{pnl_part}{alert_part}。{lvl_part}{detail_txt} **建议**：{wc.get('suggestion') or w.get('user_note') or '-'}{risk_part}"
+            f"- {tag_part}**{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{mf_part}{pnl_part}{alert_part}。{lvl_part}**技术分析**：{tech_txt}{prob_part}"
         )
 
     lines += ["", "## 六、历史推荐跟踪与前日预判复盘", ""]
@@ -1172,13 +1235,8 @@ def open_desktop_workbench(date_iso: str):
     open_in_chrome(LATEST_HTML_PATH)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="渲染 A 股每日复盘 HTML/Markdown 并更新归档目录")
-    parser.add_argument("--date", help="日期 YYYY-MM-DD，默认为今天", default=None)
-    parser.add_argument("--no-open", action="store_true", help="渲染后不自动打开桌面应用")
-    args = parser.parse_args()
-
-    date_iso = args.date or datetime.datetime.now().strftime("%Y-%m-%d")
+def render_date(date_iso: str, rebuild_archive: bool = True) -> dict[str, Any]:
+    """进程内渲染指定日期 HTML/Markdown 报告，并按需刷新历史归档目录。"""
     data_path = DATA_DIR / f"{date_iso}.json"
     analysis_path = DATA_DIR / f"{date_iso}_analysis.json"
 
@@ -1204,11 +1262,37 @@ def main():
 
         if has_analysis and analysis.get("potential_stocks"):
             update_picks_history(date_iso, analysis.get("potential_stocks", []))
+        if rebuild_archive:
+            rebuild_archive_index()
+        return {
+            "date_iso": date_iso,
+            "html_path": report_html_path,
+            "md_path": report_md_path,
+            "has_analysis": has_analysis,
+            "rebuild_archive": rebuild_archive,
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="渲染 A 股每日复盘 HTML/Markdown 并更新归档目录")
+    parser.add_argument("--date", help="日期 YYYY-MM-DD，默认为今天", default=None)
+    parser.add_argument("--no-open", action="store_true", help="渲染后不自动打开桌面应用")
+    parser.add_argument("--skip-archive", action="store_true", help="跳过重建 历史复盘目录.html（批量渲染时使用）")
+    parser.add_argument("--rebuild-archive-only", action="store_true", help="仅重建 历史复盘目录.html")
+    args = parser.parse_args()
+
+    if args.rebuild_archive_only:
         rebuild_archive_index()
-        print(
-            f"OK: rendered {report_html_path}, {report_md_path}, {LATEST_HTML_PATH}, {ARCHIVE_HTML_PATH} "
-            f"(has_analysis={has_analysis})"
-        )
+        print(f"OK: rebuilt archive index {ARCHIVE_HTML_PATH}")
+        return
+
+    date_iso = args.date or datetime.datetime.now().strftime("%Y-%m-%d")
+    res = render_date(date_iso, rebuild_archive=not args.skip_archive)
+    print(
+        f"OK: rendered {res['html_path']}, {res['md_path']}, {LATEST_HTML_PATH}"
+        f"{', ' + str(ARCHIVE_HTML_PATH) if res['rebuild_archive'] else ''} "
+        f"(has_analysis={res['has_analysis']})"
+    )
 
     if not args.no_open:
         open_desktop_workbench(date_iso)

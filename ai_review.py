@@ -13,14 +13,12 @@ import argparse
 import datetime
 import json
 import re
-import subprocess
-import sys
+import time
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from common import BASE_DIR, DATA_DIR, FileRunLock, has_full_market_analysis
+import render_report
 import watchlist_ai
 
 CORE_INDEX_NAMES = (
@@ -68,8 +66,15 @@ def _find_prev_analysis(date_iso: str) -> dict[str, Any] | None:
     return None
 
 
+_FLASH_NEWS_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
 def _fetch_today_flash_news(date_iso: str, limit: int = 15) -> list[str]:
-    """仅当目标日期距今 <= 1 天时，静默拉取新浪 7x24 财经快讯摘要作为真实新闻上下文"""
+    """仅当目标日期距今 <= 1 天时，静默拉取新浪 7x24 财经快讯摘要作为真实新闻上下文（含 180s 缓存）"""
+    now_mono = time.monotonic()
+    cached = _FLASH_NEWS_CACHE.get(date_iso)
+    if cached and now_mono < cached[0]:
+        return list(cached[1])
     try:
         target_dt = datetime.datetime.strptime(date_iso, "%Y-%m-%d").date()
         if abs((datetime.date.today() - target_dt).days) > 1:
@@ -78,15 +83,17 @@ def _fetch_today_flash_news(date_iso: str, limit: int = 15) -> list[str]:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Referer": "https://finance.sina.com.cn/",
         }
-        with httpx.Client(headers=headers, timeout=3.0) as client:
-            resp = client.get(
-                "https://zhibo.sina.com.cn/api/zhibo/feed",
-                params={"page": 1, "page_size": 40, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
-            )
-            if resp.status_code != 200:
-                return []
-            feed = ((resp.json().get("result") or {}).get("data") or {}).get("feed") or {}
-            rows = feed.get("list") or []
+        client = watchlist_ai._get_http_client()
+        resp = client.get(
+            "https://zhibo.sina.com.cn/api/zhibo/feed",
+            params={"page": 1, "page_size": 40, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
+            headers=headers,
+            timeout=3.0,
+        )
+        if resp.status_code != 200:
+            return []
+        feed = ((resp.json().get("result") or {}).get("data") or {}).get("feed") or {}
+        rows = feed.get("list") or []
         out: list[str] = []
         for r in rows:
             ctime = str(r.get("create_time") or "")
@@ -99,6 +106,7 @@ def _fetch_today_flash_news(date_iso: str, limit: int = 15) -> list[str]:
             out.append(f"[{ctime[-8:]}] {txt[:130]}")
             if len(out) >= limit:
                 break
+        _FLASH_NEWS_CACHE[date_iso] = (now_mono + 180.0, list(out))
         return out
     except Exception:
         return []
@@ -203,7 +211,7 @@ def _build_full_review_prompts(
         "2. 若 `today_flash_news` 为空，`major_news` 必须聚焦于当日真实盘面结构异动、领涨领跌板块、主力资金净流向与高标梯队的客观归纳，绝不虚构消息。\n"
         "3. `potential_stocks` 必须选 5 只（2 只短线情绪 + 3 只机构趋势中军），且必须从 `emotion_candidates` 与 `trend_candidates` 中挑选并准确填写 `symbol`。\n"
         "4. `index_forecasts` 必须覆盖全部 6 大核心指数：上证指数、沪深300、创业板指、科创50、中证1000、中证全指(全A)。\n"
-        "5. `watchlist_comments` 必须逐只覆盖 `watchlist` 中的全部已匹配股票（若 `watchlist` 为空则输出空数组 `[]`）；`action_signal` 只能选：偏强持有、持有观察、逢高减仓、低吸试错、警戒防守、观望等待；`support_level`/`resistance_level` 必须为数字。\n"
+        "5. `watchlist_comments` 必须逐只覆盖 `watchlist` 中的全部已匹配股票（若 `watchlist` 为空则输出空数组 `[]`）；严禁输出任何操作建议或风险提示，只输出客观技术分析与未来 3-5 个交易日预期走势概率；`support_level`/`resistance_level` 必须为数字；`potential_stocks` 与 `watchlist_comments` 的 `trend_prob` 均须包含 `up`/`sideways`/`down` 三个非负整数且严格相加等于 100。\n"
         "6. 若 `data_quality_warnings` 非空，须在 `market_headline` 或 `major_news` 中如实提示。\n\n"
         "严格输出合法 JSON，顶层键如下：\n"
         "{\n"
@@ -213,13 +221,53 @@ def _build_full_review_prompts(
         '  "major_news": [{"category": "板块催化/资金风向/盘面异动/宏观快讯", "impact": "强利好/偏利好/重点关注/分化警惕/偏利空警示", "title": "...", "summary": "...", "market_impact": "..."}],\n'
         '  "index_forecasts": [{"name": "上证指数", "stance": "2-6字定调", "comment": "含关键点位与均线预判（50-90字）"}],\n'
         '  "monthly_top3_themes": [{"name": "...", "tag": "...", "logic": "...", "strategy": "..."}],\n'
-        '  "potential_stocks": [{"name": "...", "symbol": "6位代码", "tier": "短线情绪.../机构趋势中军", "logic": "...", "risk": "..."}],\n'
-        '  "watchlist_comments": [{"symbol": "6位代码", "name": "...", "action_signal": "...", "status_tag": "...", "support_level": 0.0, "resistance_level": 0.0, "technical_view": "...", "capital_view": "...", "comment": "...", "suggestion": "...", "risk_points": "..."}],\n'
+        '  "potential_stocks": [{"name": "...", "symbol": "6位代码", "tier": "短线情绪.../机构趋势中军", "logic": "...", "technical_analysis": "量价、换手与形态技术分析(40-90字)", "trend_prob": {"up": 50, "sideways": 30, "down": 20}, "trend_note": "未来3-5日走势推演条件(20-45字)"}],\n'
+        '  "watchlist_comments": [{"symbol": "6位代码", "name": "...", "status_tag": "4-10字客观技术状态标签", "support_level": 0.0, "resistance_level": 0.0, "technical_analysis": "综合均线、量价、区间分位与主力资金的技术分析(80-150字)", "trend_prob": {"up": 50, "sideways": 30, "down": 20}, "trend_note": "未来3-5日走势概率依据与演变条件(25-55字)"}],\n'
         '  "tomorrow_events": ["次日重点观察维度或关键事件（3-5条）"]\n'
         "}"
     )
-    user_prompt = f"请为 {date_iso} 生成完整复盘 JSON，精确数据如下：\n{json.dumps(context_payload, ensure_ascii=False)}"
+    user_prompt = f"请为 {date_iso} 生成完整复盘 JSON，精确数据如下：\n{json.dumps(context_payload, ensure_ascii=False, separators=(',', ':'))}"
     return system_prompt, user_prompt
+
+
+def _calc_rule_potential_tech_and_prob(
+    cand: dict[str, Any],
+    is_emotion: bool,
+) -> tuple[str, dict[str, int], str]:
+    """为候选潜力股生成客观技术分析与未来 3-5 日预期走势概率。"""
+    pct = float(cand.get("pct_chg") or 0.0)
+    amt = float(cand.get("amount_yi") or 0.0)
+    tr = cand.get("turnover_rate")
+    mv = cand.get("total_mv_yi")
+    tag = str(cand.get("tag") or "").strip()
+
+    tr_txt = f"、换手 {tr}%" if tr is not None else ""
+    mv_txt = f"、总市值 {mv} 亿" if mv is not None else ""
+    tag_txt = f"（{tag}）" if tag else ""
+
+    if is_emotion:
+        tech = (
+            f"短线情绪高标{tag_txt}，当日涨幅 {pct:+.2f}%、成交 {amt:.2f} 亿元{tr_txt}，"
+            "量价放量换手活跃，属于短线动量领涨形态。"
+        )
+        if tr is not None and float(tr) >= 22.0:
+            prob = {"up": 45, "sideways": 30, "down": 25}
+            note = "高位高换手下分歧概率抬升，次日若能放量承接则有望延续冲高，否则易转震荡回踩。"
+        else:
+            prob = {"up": 52, "sideways": 28, "down": 20}
+            note = "短线动量占优且筹码换手适中，若早盘承接有力则延续强势，断板则步入横盘整固。"
+    else:
+        tech = (
+            f"大盘趋势中军，当日涨跌 {pct:+.2f}%、成交 {amt:.2f} 亿元{tr_txt}{mv_txt}，"
+            "量能充沛且大资金承接稳定，呈现中线趋势推升结构。"
+        )
+        if pct >= 6.0:
+            prob = {"up": 48, "sideways": 34, "down": 18}
+            note = "单日脉冲放量明显，短期或围绕当日实体中轴震荡消化后延续趋势。"
+        else:
+            prob = {"up": 54, "sideways": 31, "down": 15}
+            note = "量价配合稳健，若成交额维持当前水平有望沿短期均线震荡上行。"
+    return tech, prob, note
 
 
 def _generate_rule_full_analysis(date_iso: str, data_obj: dict[str, Any], now_str: str) -> dict[str, Any]:
@@ -308,13 +356,27 @@ def _generate_rule_full_analysis(date_iso: str, data_obj: dict[str, Any], now_st
             "strategy": "聚焦核心前排与大资金容量中军，回踩均线低吸不追高。",
         })
 
-    cands = [
-        {**c, "tier": "短线情绪高弹性标", "logic": f"涨幅 {c.get('pct_chg')}%，成交 {c.get('amount_yi')} 亿，活跃度居前。", "risk": "短线波动较大，严守止损纪律。"}
-        for c in (data_obj.get("emotion_candidates") or [])[:2]
-    ] + [
-        {**c, "tier": "机构趋势中军", "logic": f"成交 {c.get('amount_yi')} 亿，市值 {c.get('total_mv_yi')} 亿，趋势承接较好。", "risk": "大盘缩量时防冲高回落。"}
-        for c in (data_obj.get("trend_candidates") or [])[:3]
-    ]
+    cands = []
+    for c in (data_obj.get("emotion_candidates") or [])[:2]:
+        tech, prob, note = _calc_rule_potential_tech_and_prob(c, is_emotion=True)
+        cands.append({
+            **c,
+            "tier": "短线情绪高弹性标",
+            "logic": f"涨幅 {c.get('pct_chg')}%，成交 {c.get('amount_yi')} 亿，活跃度居前。",
+            "technical_analysis": tech,
+            "trend_prob": prob,
+            "trend_note": note,
+        })
+    for c in (data_obj.get("trend_candidates") or [])[:3]:
+        tech, prob, note = _calc_rule_potential_tech_and_prob(c, is_emotion=False)
+        cands.append({
+            **c,
+            "tier": "机构趋势中军",
+            "logic": f"成交 {c.get('amount_yi')} 亿，市值 {c.get('total_mv_yi')} 亿，趋势承接较好。",
+            "technical_analysis": tech,
+            "trend_prob": prob,
+            "trend_note": note,
+        })
 
     wl_comments = [
         watchlist_ai._generate_rule_comment(w, data_obj, now_str)
@@ -350,11 +412,15 @@ def _normalize_full_analysis(
     obj = raw if isinstance(raw, dict) else {}
 
     # 1. 候选池精确数值回填（防止 LLM 篡改行情数值）
-    cand_map: dict[str, dict[str, Any]] = {}
-    for c in (data_obj.get("emotion_candidates") or []) + (data_obj.get("trend_candidates") or []):
+    cand_map: dict[str, tuple[dict[str, Any], bool]] = {}
+    for c in (data_obj.get("emotion_candidates") or []):
         sym = str(c.get("symbol") or "").strip()
         if sym and sym not in cand_map:
-            cand_map[sym] = c
+            cand_map[sym] = (c, True)
+    for c in (data_obj.get("trend_candidates") or []):
+        sym = str(c.get("symbol") or "").strip()
+        if sym and sym not in cand_map:
+            cand_map[sym] = (c, False)
 
     norm_picks: list[dict[str, Any]] = []
     seen_picks: set[str] = set()
@@ -362,12 +428,14 @@ def _normalize_full_analysis(
         if not isinstance(p, dict):
             continue
         sym = str(p.get("symbol") or "").strip()
-        base = cand_map.get(sym)
-        if not base:
+        pair = cand_map.get(sym)
+        if not pair:
             continue
+        base, is_emo = pair
         if sym in seen_picks:
             continue
         seen_picks.add(sym)
+        fb_tech, fb_prob, fb_note = _calc_rule_potential_tech_and_prob(base, is_emotion=is_emo)
         norm_picks.append({
             "name": base.get("name") or p.get("name"),
             "symbol": sym,
@@ -380,7 +448,9 @@ def _normalize_full_analysis(
             "pe_ttm": base.get("pe_ttm"),
             "turnover_rate": base.get("turnover_rate"),
             "logic": str(p.get("logic") or "").strip() or f"成交 {base.get('amount_yi')} 亿，涨幅 {base.get('pct_chg')}%。",
-            "risk": str(p.get("risk") or "").strip() or "注意板块轮动与短线回撤风险。",
+            "technical_analysis": str(p.get("technical_analysis") or "").strip() or fb_tech,
+            "trend_prob": watchlist_ai.normalize_trend_prob(p.get("trend_prob"), fb_prob),
+            "trend_note": str(p.get("trend_note") or "").strip() or fb_note,
         })
     if len(norm_picks) < 3:
         for fb in fallback.get("potential_stocks") or []:
@@ -476,11 +546,7 @@ def generate_full_review(
         ana_path.write_text(json.dumps(final_analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if rerender:
-        subprocess.run(
-            [sys.executable, str(BASE_DIR / "render_report.py"), "--date", date_iso, "--no-open"],
-            cwd=str(BASE_DIR),
-            check=False,
-        )
+        render_report.render_date(date_iso, rebuild_archive=True)
 
     return {
         "ok": True,

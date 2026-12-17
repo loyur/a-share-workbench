@@ -17,17 +17,21 @@ import datetime
 import json
 import os
 import re
-import subprocess
+import socket
 import sys
+import threading
+import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from common import BASE_DIR, CONFIG_PATH, DATA_DIR, FileRunLock
+import render_report
 
 VALID_PROVIDERS = ("auto", "gemini", "openai", "ollama", "rule")
-ACTION_SIGNALS = ("偏强持有", "持有观察", "逢高减仓", "低吸试错", "警戒防守", "观望等待")
+DEFAULT_TREND_PROB: dict[str, int] = {"up": 35, "sideways": 40, "down": 25}
 
 DEFAULT_AI_CONFIG: dict[str, Any] = {
     "provider": "auto",
@@ -136,29 +140,71 @@ def save_ai_config(patch: dict[str, Any]) -> dict[str, Any]:
         root_cfg["ai_review"] = current
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         CONFIG_PATH.write_text(json.dumps(root_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _OLLAMA_CACHE_LOCK:
+        _OLLAMA_PROBE_CACHE.clear()
     return get_ai_engine_status(probe_local=True)
 
 
-def probe_ollama(base_url: str, timeout: float = 1.2) -> tuple[bool, list[str], str]:
-    """探测本地 Ollama (/api/tags) 或 OpenAI-compatible (/v1/models) 服务"""
-    url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+_OLLAMA_CACHE_LOCK = threading.Lock()
+_OLLAMA_PROBE_CACHE: dict[str, tuple[float, tuple[bool, list[str], str]]] = {}
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None:
+        with _HTTP_CLIENT_LOCK:
+            if _HTTP_CLIENT is None:
+                _HTTP_CLIENT = httpx.Client(
+                    timeout=45.0,
+                    limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                )
+    return _HTTP_CLIENT
+
+
+def _is_tcp_port_open(base_url: str, timeout: float = 0.15) -> bool:
     try:
-        with httpx.Client(timeout=timeout) as client:
-            r = client.get(f"{url}/api/tags")
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def probe_ollama(base_url: str, timeout: float = 1.2) -> tuple[bool, list[str], str]:
+    """探测本地 Ollama (/api/tags) 或 OpenAI-compatible (/v1/models) 服务（含快速端口预检与 30s TTL 缓存）"""
+    url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+    now = time.monotonic()
+    with _OLLAMA_CACHE_LOCK:
+        cached = _OLLAMA_PROBE_CACHE.get(url)
+        if cached and now < cached[0]:
+            return cached[1]
+
+    res: tuple[bool, list[str], str] = (False, [], "")
+    if _is_tcp_port_open(url, timeout=0.15):
+        client = _get_http_client()
+        try:
+            r = client.get(f"{url}/api/tags", timeout=timeout)
             if r.status_code == 200:
                 models = [str(m.get("name", "")).strip() for m in r.json().get("models", []) if m.get("name")]
-                return True, models, "ollama"
-    except Exception:
-        pass
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            r2 = client.get(f"{url}/v1/models")
-            if r2.status_code == 200:
-                models = [str(m.get("id", "")).strip() for m in r2.json().get("data", []) if m.get("id")]
-                return True, models, "openai_local"
-    except Exception:
-        pass
-    return False, [], ""
+                res = (True, models, "ollama")
+        except Exception:
+            pass
+        if not res[0]:
+            try:
+                r2 = client.get(f"{url}/v1/models", timeout=timeout)
+                if r2.status_code == 200:
+                    models = [str(m.get("id", "")).strip() for m in r2.json().get("data", []) if m.get("id")]
+                    res = (True, models, "openai_local")
+            except Exception:
+                pass
+
+    with _OLLAMA_CACHE_LOCK:
+        _OLLAMA_PROBE_CACHE[url] = (now + 30.0, res)
+    return res
 
 
 def _resolve_active_engine(cfg: dict[str, Any], ollama_online: bool, ollama_models: list[str]) -> str:
@@ -252,10 +298,10 @@ def _call_gemini(
         },
     }
     timeout = float(timeout_override or cfg.get("timeout_sec") or 45)
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, params={"key": api_key}, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
+    client = _get_http_client()
+    resp = client.post(url, params={"key": api_key}, json=payload, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
     cands = data.get("candidates") or []
     if not cands:
         raise RuntimeError(f"Gemini 未返回有效候选内容: {str(data)[:180]}")
@@ -289,13 +335,13 @@ def _call_openai_compat(
         "response_format": {"type": "json_object"},
     }
     timeout = float(timeout_override or cfg.get("timeout_sec") or 45)
-    with httpx.Client(timeout=timeout) as client:
-        resp = client.post(url, headers=headers, json=body)
-        if resp.status_code == 400 and "response_format" in resp.text:
-            body.pop("response_format", None)
-            resp = client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        data = resp.json()
+    client = _get_http_client()
+    resp = client.post(url, headers=headers, json=body, timeout=timeout)
+    if resp.status_code == 400 and "response_format" in resp.text:
+        body.pop("response_format", None)
+        resp = client.post(url, headers=headers, json=body, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
     text = str(data["choices"][0]["message"]["content"] or "").strip()
     if not text:
         raise RuntimeError("OpenAI 兼容接口返回为空")
@@ -317,37 +363,39 @@ def _call_ollama(
         raise RuntimeError("本地模型服务未发现可用模型")
 
     timeout = float(timeout_override or cfg.get("timeout_sec") or 45)
-    with httpx.Client(timeout=timeout) as client:
-        if kind == "ollama":
-            resp = client.post(
-                f"{base}/api/chat",
-                json={
-                    "model": model,
-                    "stream": False,
-                    "format": "json",
-                    "options": {"temperature": 0.2},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            text = str((resp.json().get("message") or {}).get("content") or "").strip()
-        else:
-            resp = client.post(
-                f"{base}/v1/chat/completions",
-                json={
-                    "model": model,
-                    "temperature": 0.2,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            text = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
+    client = _get_http_client()
+    if kind == "ollama":
+        resp = client.post(
+            f"{base}/api/chat",
+            json={
+                "model": model,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.2},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        text = str((resp.json().get("message") or {}).get("content") or "").strip()
+    else:
+        resp = client.post(
+            f"{base}/v1/chat/completions",
+            json={
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            },
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        text = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
     if not text:
         raise RuntimeError("本地模型返回文本为空")
     return text, f"本地模型 ({model})"
@@ -433,8 +481,138 @@ def _pick_support_resistance(stock: dict[str, Any]) -> tuple[float | None, float
     return round(support, 2), round(resistance, 2)
 
 
+def normalize_trend_prob(raw: Any, fallback: dict[str, int] | None = None) -> dict[str, int]:
+    """将模型或规则输出的走势概率归一化为严格求和 100 的非负整数 {up, sideways, down}。"""
+    fb = dict(fallback or DEFAULT_TREND_PROB)
+    if not isinstance(raw, dict):
+        return fb
+
+    def _pick(keys: tuple[str, ...]) -> float | None:
+        for k in keys:
+            if k in raw and raw[k] is not None:
+                v = raw[k]
+                if isinstance(v, str):
+                    v = v.strip().rstrip("%")
+                try:
+                    return float(v)
+                except Exception:
+                    continue
+        return None
+
+    u = _pick(("up", "rise", "bull"))
+    s = _pick(("sideways", "flat", "oscillate", "neutral"))
+    d = _pick(("down", "fall", "bear"))
+    if u is None or s is None or d is None:
+        return fb
+
+    u = max(0.0, u)
+    s = max(0.0, s)
+    d = max(0.0, d)
+    total = u + s + d
+    if total <= 0:
+        return fb
+    if total <= 1.05:
+        u *= 100.0
+        s *= 100.0
+        d *= 100.0
+        total = u + s + d
+
+    vals = [u / total * 100.0, s / total * 100.0, d / total * 100.0]
+    ints = [int(round(x)) for x in vals]
+    diff = 100 - sum(ints)
+    if diff != 0:
+        idx = max(range(3), key=lambda i: ints[i])
+        ints[idx] = max(0, ints[idx] + diff)
+        if sum(ints) != 100:
+            return fb
+    return {"up": ints[0], "sideways": ints[1], "down": ints[2]}
+
+
+def _calc_rule_trend_prob(
+    stock: dict[str, Any],
+    market_ctx: dict[str, Any],
+    support: float | None,
+    resistance: float | None,
+) -> tuple[dict[str, int], str]:
+    """基于量价、均线、分位与资金流向计算未来 3-5 日走势概率及客观技术推演条件。"""
+    close = _to_float_or_none(stock.get("close"))
+    pct_chg = _to_float_or_none(stock.get("pct_chg")) or 0.0
+    vol_ratio = _to_float_or_none(stock.get("volume_ratio"))
+    ma5 = _to_float_or_none(stock.get("ma5"))
+    ma10 = _to_float_or_none(stock.get("ma10"))
+    ma20 = _to_float_or_none(stock.get("ma20"))
+    ma_align = str(stock.get("ma_alignment") or "")
+    pos_20d = _to_float_or_none(stock.get("pos_20d_pct"))
+    alpha = _to_float_or_none(stock.get("alpha_vs_median_pct"))
+    if alpha is None:
+        med = _to_float_or_none((market_ctx.get("market_breadth") or {}).get("median_pct_chg"))
+        if med is not None:
+            alpha = round(pct_chg - med, 2)
+    mf_wan = _to_float_or_none(stock.get("main_net_flow_wan"))
+    mf_5d = _to_float_or_none(stock.get("main_net_flow_5d_wan"))
+    bias_ma5 = _to_float_or_none(stock.get("bias_ma5_pct"))
+    if bias_ma5 is None and close is not None and ma5 and ma5 > 0:
+        bias_ma5 = round((close / ma5 - 1.0) * 100.0, 2)
+
+    score = 0.0
+    if "多头" in ma_align:
+        score += 2.2
+    elif "空头" in ma_align:
+        score -= 2.2
+    elif close is not None and ma20 is not None:
+        score += 0.8 if close >= ma20 else -0.8
+
+    if close is not None and ma5 is not None:
+        score += 0.7 if close >= ma5 else -0.7
+    if close is not None and ma10 is not None:
+        score += 0.5 if close >= ma10 else -0.5
+
+    if pct_chg >= 5.0:
+        score += 1.0
+    elif pct_chg >= 1.5:
+        score += 0.6
+    elif pct_chg <= -5.0:
+        score -= 1.2
+    elif pct_chg <= -1.5:
+        score -= 0.6
+
+    if alpha is not None:
+        score += 0.8 if alpha >= 1.5 else (-0.8 if alpha <= -1.5 else 0.0)
+    if mf_wan is not None:
+        score += 0.8 if mf_wan > 200 else (-0.8 if mf_wan < -200 else 0.0)
+    if mf_5d is not None:
+        score += 0.6 if mf_5d > 500 else (-0.6 if mf_5d < -500 else 0.0)
+    if vol_ratio is not None and vol_ratio >= 1.4 and pct_chg > 0:
+        score += 0.5
+    if pos_20d is not None and pos_20d >= 90 and bias_ma5 is not None and bias_ma5 >= 8.0:
+        score -= 0.7  # 短线偏离均线过大，均值回归震荡/回踩概率抬升
+
+    # 将 score 映射至合理概率区间（避免极端 0/100）
+    score = max(-5.0, min(5.0, score))
+    up = int(round(36 + score * 5.2))
+    down = int(round(26 - score * 4.0))
+    up = max(12, min(70, up))
+    down = max(10, min(65, down))
+    if up + down > 88:
+        scale = 88.0 / (up + down)
+        up = int(round(up * scale))
+        down = int(round(down * scale))
+    sideways = 100 - up - down
+    prob = {"up": up, "sideways": sideways, "down": down}
+
+    sup_txt = f"{support:.2f}" if support is not None else "近期低点"
+    res_txt = f"{resistance:.2f}" if resistance is not None else "前高"
+    if up >= down + 12:
+        note = f"均线与动量偏多，若放量突破 {res_txt} 元有望延续上行；回踩 {sup_txt} 元不破则维持强势震荡。"
+    elif down >= up + 10:
+        note = f"均线结构偏弱，反抽若受阻于 {res_txt} 元仍存惯性下探压力；失守 {sup_txt} 元则弱势延续。"
+    else:
+        note = f"多空力量暂趋均衡，大概率围绕 {sup_txt}-{res_txt} 元区间震荡消化，放量方向决定后续波段。"
+    return prob, note
+
+
 def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], now_str: str) -> dict[str, Any]:
-    """内置量化规则兜底引擎：基于量价、均线、资金流、盈亏与解禁生成结构化个股点评"""
+    """内置量化规则兜底引擎：基于量价、均线、区间分位与资金流生成客观技术分析与走势概率"""
     symbol = str(stock.get("symbol") or "")
     name = str(stock.get("name") or symbol)
     close = _to_float_or_none(stock.get("close"))
@@ -469,40 +647,17 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         if med is not None:
             alpha = round(pct_chg - med, 2)
 
+    bias_ma5 = _to_float_or_none(stock.get("bias_ma5_pct"))
+    if bias_ma5 is None and close is not None and ma5 and ma5 > 0:
+        bias_ma5 = round((close / ma5 - 1.0) * 100.0, 2)
+
     mf_wan = _to_float_or_none(stock.get("main_net_flow_wan"))
     mf_5d = _to_float_or_none(stock.get("main_net_flow_5d_wan"))
     mf_ratio = _to_float_or_none(stock.get("main_net_ratio_pct"))
-    cost_price = _to_float_or_none(stock.get("cost_price"))
-    pnl_pct = _to_float_or_none(stock.get("pnl_pct"))
-    position = str(stock.get("position") or "").strip()
-    alert_status = str(stock.get("alert_status") or "normal")
-    floats = stock.get("upcoming_floats") or []
     lhb = stock.get("lhb")
     support, resistance = _pick_support_resistance(stock)
 
-    # 操作信号决策
-    if alert_status == "stop_loss_hit":
-        action_signal = "警戒防守"
-    elif alert_status == "take_profit_hit":
-        action_signal = "逢高减仓"
-    elif ma_align == "多头排列" and pct_chg >= 0 and (mf_wan is None or mf_wan >= -200) and (pos_20d is None or pos_20d <= 85):
-        action_signal = "偏强持有"
-    elif pos_20d is not None and pos_20d >= 88 and (pct_chg >= 5.0 or (turnover is not None and turnover >= 12.0)):
-        action_signal = "逢高减仓"
-    elif ma_align == "空头排列" or (ma20 is not None and close is not None and close < ma20 and (alpha is not None and alpha < -0.5)):
-        action_signal = "警戒防守" if (pnl_pct is not None and pnl_pct <= -15) else "观望等待"
-    elif (
-        ma_align in ("均线粘合", "均线震荡")
-        and mf_wan is not None
-        and mf_wan > 0
-        and pct_chg >= 0
-        and (pos_20d is None or pos_20d <= 65)
-    ):
-        action_signal = "低吸试错"
-    else:
-        action_signal = "持有观察"
-
-    # 状态标签
+    # 客观技术状态标签
     tag_parts = []
     if pct_chg >= 9.5:
         tag_parts.append("涨停领涨")
@@ -520,99 +675,48 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         tag_parts.append(ma_align)
     status_tag = " · ".join(tag_parts[:2])
 
-    # 技术量价
+    # 整合技术分析（量价、均线、分位、乖离与主力资金）
     tech_bits = [f"今日收报 {close:.2f} 元（{pct_chg:+.2f}%）" if close is not None else f"今日涨跌 {pct_chg:+.2f}%"]
+    if pct_5d is not None or mtd_pct is not None:
+        perf = []
+        if pct_5d is not None:
+            perf.append(f"5日 {pct_5d:+.2f}%")
+        if mtd_pct is not None:
+            perf.append(f"本月 {mtd_pct:+.2f}%")
+        tech_bits.append("，".join(perf))
     if amount_yi is not None:
-        vr_txt = f"，量比 {vol_ratio:.2f}" if vol_ratio is not None else ""
-        tr_txt = f"，换手 {turnover:.2f}%" if turnover is not None else ""
+        vr_txt = f"、量比 {vol_ratio:.2f}" if vol_ratio is not None else ""
+        tr_txt = f"、换手 {turnover:.2f}%" if turnover is not None else ""
         tech_bits.append(f"成交 {amount_yi:.2f} 亿元{vr_txt}{tr_txt}")
     if ma5 is not None and ma20 is not None:
-        tech_bits.append(f"呈{ma_align or '均线震荡'}（MA5 {ma5:.2f} / MA20 {ma20:.2f}）")
+        ma10_txt = f" / MA10 {ma10:.2f}" if ma10 is not None else ""
+        bias_txt = f"（MA5乖离 {bias_ma5:+.2f}%）" if bias_ma5 is not None else ""
+        tech_bits.append(f"均线呈{ma_align or '均线震荡'}（MA5 {ma5:.2f}{ma10_txt} / MA20 {ma20:.2f}）{bias_txt}")
     if pos_20d is not None:
         tech_bits.append(f"位于近 20 日区间 {pos_20d:.1f}% 分位")
     if alpha is not None:
         tech_bits.append(f"跑赢全A中位数 {alpha:+.2f}%" if alpha >= 0 else f"跑输全A中位数 {alpha:+.2f}%")
-    technical_view = "，".join(tech_bits) + "。"
-
-    # 资金筹码
-    cap_bits = []
     if mf_wan is not None:
         dir_txt = "净流入" if mf_wan >= 0 else "净流出"
         ratio_txt = f"（占成交 {mf_ratio:+.2f}%）" if mf_ratio is not None else ""
-        cap_bits.append(f"当日主力资金{dir_txt} {abs(mf_wan):.1f} 万元{ratio_txt}")
-    if mf_5d is not None:
-        dir_5d = "净流入" if mf_5d >= 0 else "净流出"
-        cap_bits.append(f"近 5 日主力累计{dir_5d} {abs(mf_5d):.1f} 万元")
+        mf5_txt = f"，5日累计{'净流入' if mf_5d >= 0 else '净流出'} {abs(mf_5d):.1f} 万元" if mf_5d is not None else ""
+        tech_bits.append(f"当日主力{dir_txt} {abs(mf_wan):.1f} 万元{ratio_txt}{mf5_txt}")
     if lhb:
         rs = "、".join((lhb.get("reasons") or [])[:2])
-        cap_bits.append(f"今日登上龙虎榜（净买入 {lhb.get('net_buy_wan', 0):+.1f} 万元{('，' + rs) if rs else ''}）")
-    if not cap_bits:
-        cap_bits.append("当前未获取到个股主力资金分项明细，建议结合成交额与换手率变化观察资金承接")
-    capital_view = "，".join(cap_bits) + "。"
+        tech_bits.append(f"登上龙虎榜（净买入 {lhb.get('net_buy_wan', 0):+.1f} 万元{('，' + rs) if rs else ''}）")
+    technical_analysis = "，".join(tech_bits) + "。"
 
-    # 综合点评
-    perf_bits = []
-    if pct_5d is not None:
-        perf_bits.append(f"5日 {pct_5d:+.2f}%")
-    if mtd_pct is not None:
-        perf_bits.append(f"本月 {mtd_pct:+.2f}%")
-    perf_str = f"（{'，'.join(perf_bits)}）" if perf_bits else ""
-    pos_info = ""
-    if cost_price is not None and pnl_pct is not None:
-        pos_info = f" 当前持仓成本 {cost_price:.2f} 元{(' · ' + position) if position else ''}，浮盈 {pnl_pct:+.2f}%。"
-    comment = f"{name}（{symbol}）{perf_str}{technical_view}{capital_view}{pos_info}".strip()
-
-    # 操作建议
-    sug_parts = []
-    if alert_status == "stop_loss_hit":
-        sug_parts.append(f"已触发预设止损预警（{stock.get('stop_loss_price')} 元），优先执行纪律减仓或止损，避免亏损扩大")
-    elif alert_status == "take_profit_hit":
-        sug_parts.append(f"已触及预设止盈目标（{stock.get('take_profit_price')} 元），建议分批落袋锁盈，剩余仓位沿 5 日线移动止盈")
-    elif action_signal == "偏强持有":
-        sug_parts.append(f"趋势与量价配合尚可，可依托支撑位 {support} 元顺势持有，关注 {resistance} 元附近突破放量情况")
-    elif action_signal == "逢高减仓":
-        sug_parts.append(f"短线处于相对高位区间，接近 {resistance} 元压力位宜逢高兑现部分筹码，不追高")
-    elif action_signal == "低吸试错":
-        sug_parts.append(f"资金有回流迹象且位置不高，可围绕 {support} 元支撑轻仓观察低吸机会，跌破则及时离场")
-    elif action_signal == "警戒防守":
-        sug_parts.append(f"走势偏弱或仓位压力较大，切忌盲目补仓摊薄，反抽 {resistance} 元压力带宜减仓降风险，严守 {support} 元防守")
-    else:
-        sug_parts.append(f"短线以区间震荡思路对待，下看 {support} 元支撑、上看 {resistance} 元压力，等待放量方向确认")
-
-    if stock.get("take_profit_price") is None and stock.get("stop_loss_price") is None:
-        sug_parts.append(f"建议在「自选股管理」补设止损（参考 {support} 元）与目标止盈线")
-    if stock.get("user_note"):
-        sug_parts.append(f"结合个人备注：{stock['user_note']}")
-    suggestion = "；".join(sug_parts) + "。"
-
-    # 风险提示
-    risks = []
-    if floats:
-        f0 = floats[0]
-        risks.append(f"未来 60 天存在限售股解禁（{f0.get('float_date')}，占比 {f0.get('float_ratio_pct')}%）")
-    pe = _to_float_or_none(stock.get("pe_ttm"))
-    if pe is not None and (pe > 100 or pe < 0):
-        risks.append(f"估值偏高/承压（PE-TTM {pe:.1f}），业绩兑现窗口波动可能放大")
-    if mf_wan is not None and mf_wan < -500:
-        risks.append(f"今日主力净流出 {abs(mf_wan):.1f} 万元，留意短线抛压延续")
-    if position in ("100%", "10成", "10成仓", "9成", "9成仓", "8成", "8成仓"):
-        risks.append(f"单票仓位偏重（{position}），净值对单股波动敏感度高")
-    if not risks:
-        risks.append("关注大盘量能变化与所属板块轮动节奏，谨防无量冲高回落。")
-    risk_points = "；".join(risks)
+    trend_prob, trend_note = _calc_rule_trend_prob(stock, market_ctx, support, resistance)
 
     return {
         "symbol": symbol,
         "name": name,
-        "action_signal": action_signal,
         "status_tag": status_tag,
         "support_level": support,
         "resistance_level": resistance,
-        "technical_view": technical_view,
-        "capital_view": capital_view,
-        "comment": comment,
-        "suggestion": suggestion,
-        "risk_points": risk_points,
+        "technical_analysis": technical_analysis,
+        "trend_prob": trend_prob,
+        "trend_note": trend_note,
         "engine": "内置量化规则引擎（兜底）",
         "updated_at": now_str,
     }
@@ -644,17 +748,18 @@ def _build_watchlist_prompts(date_iso: str, stocks: list[dict[str, Any]], market
     }
 
     system_prompt = (
-        "你是一位严谨、客观、实战经验丰富的 A 股投研复盘分析师。请全程使用简体中文输出严格合法的 JSON。\n"
+        "你是一位严谨、客观的 A 股量化技术分析研究员。请全程使用简体中文输出严格合法的 JSON。\n"
         "铁律：\n"
-        "1. 只能基于提供的精确行情、均线、主力资金流、持仓成本/仓位、止盈止损、解禁与大盘背景分析，严禁编造任何未提供的数字或未证实的公告新闻。\n"
-        "2. 必须为传入的每一只自选股生成一条完整点评记录，不可遗漏。\n"
-        "3. `action_signal` 必须严格从以下 6 个词中选一：偏强持有、持有观察、逢高减仓、低吸试错、警戒防守、观望等待。\n"
+        "1. 只能基于提供的精确行情、均线、量比、换手率、20日分位、乖离率、主力资金流与大盘背景做客观技术分析，严禁编造任何未提供的数字或未证实的公告新闻。\n"
+        "2. 必须为传入的每一只自选股生成一条完整记录，不可遗漏。\n"
+        "3. 严禁输出任何买卖操作指令（如建议买入/卖出/减仓/低吸/止损）或风险提示语，只做客观技术面拆解与未来 3-5 个交易日走势概率推演。\n"
         "4. `support_level` 和 `resistance_level` 必须输出数字（float，单位元）。\n"
-        '5. 输出格式严格为：{"watchlist_comments": [{"symbol": "6位代码", "name": "股票简称", "action_signal": "...", "status_tag": "4-10字状态标签", "support_level": 0.0, "resistance_level": 0.0, "technical_view": "技术量价分析(50-90字)", "capital_view": "资金与筹码分析(40-80字)", "comment": "综合点评(80-140字)", "suggestion": "具体可执行的持仓/观察操作建议(60-110字)", "risk_points": "核心风险点(30-70字)"}]}'
+        "5. `trend_prob` 必须包含 `up`、`sideways`、`down` 三个非负整数（代表未来 3-5 个交易日上涨、震荡、下跌的概率百分比），且 `up + sideways + down` 必须严格等于 100。\n"
+        '6. 输出格式严格为：{"watchlist_comments": [{"symbol": "6位代码", "name": "股票简称", "status_tag": "4-10字客观技术状态标签", "support_level": 0.0, "resistance_level": 0.0, "technical_analysis": "综合均线排列、量价关系、量比换手、20日分位、乖离率与主力资金流向的技术分析(80-150字)", "trend_prob": {"up": 50, "sideways": 30, "down": 20}, "trend_note": "未来3-5个交易日走势概率依据与关键支撑/压力位演变条件(25-55字)"}]}'
     )
     user_prompt = (
-        f"当日市场背景：\n{json.dumps(context_summary, ensure_ascii=False, indent=2)}\n\n"
-        f"待点评自选股精确数据（共 {len(stocks)} 只）：\n{json.dumps(stocks, ensure_ascii=False, indent=2)}"
+        f"当日市场背景：\n{json.dumps(context_summary, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"待分析自选股精确数据（共 {len(stocks)} 只）：\n{json.dumps(stocks, ensure_ascii=False, separators=(',', ':'))}"
     )
     return system_prompt, user_prompt
 
@@ -667,9 +772,6 @@ def _normalize_comment(
     fallback_item: dict[str, Any],
 ) -> dict[str, Any]:
     raw = raw_item if isinstance(raw_item, dict) else {}
-    sig = str(raw.get("action_signal") or "").strip()
-    if sig not in ACTION_SIGNALS:
-        sig = fallback_item["action_signal"]
 
     sup = _to_float_or_none(raw.get("support_level"))
     res = _to_float_or_none(raw.get("resistance_level"))
@@ -678,18 +780,27 @@ def _normalize_comment(
     if res is None:
         res = fallback_item["resistance_level"]
 
+    tech = str(raw.get("technical_analysis") or "").strip()
+    if not tech:
+        legacy_parts = [
+            str(raw.get("technical_view") or "").strip(),
+            str(raw.get("capital_view") or "").strip(),
+            str(raw.get("comment") or "").strip(),
+        ]
+        tech = " ".join(p for p in legacy_parts if p) or fallback_item["technical_analysis"]
+
+    prob = normalize_trend_prob(raw.get("trend_prob"), fallback_item["trend_prob"])
+    trend_note = str(raw.get("trend_note") or "").strip() or fallback_item.get("trend_note", "")
+
     return {
         "symbol": str(stock.get("symbol") or fallback_item["symbol"]),
         "name": str(stock.get("name") or fallback_item["name"]),
-        "action_signal": sig,
         "status_tag": str(raw.get("status_tag") or "").strip() or fallback_item["status_tag"],
         "support_level": sup,
         "resistance_level": res,
-        "technical_view": str(raw.get("technical_view") or "").strip() or fallback_item["technical_view"],
-        "capital_view": str(raw.get("capital_view") or "").strip() or fallback_item["capital_view"],
-        "comment": str(raw.get("comment") or "").strip() or fallback_item["comment"],
-        "suggestion": str(raw.get("suggestion") or "").strip() or fallback_item["suggestion"],
-        "risk_points": str(raw.get("risk_points") or "").strip() or fallback_item["risk_points"],
+        "technical_analysis": tech,
+        "trend_prob": prob,
+        "trend_note": trend_note,
         "engine": engine_label if raw_item else fallback_item["engine"],
         "updated_at": now_str,
     }
@@ -805,11 +916,7 @@ def generate_watchlist_comments(
         ana_path.write_text(json.dumps(ana_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if rerender:
-        subprocess.run(
-            [sys.executable, str(BASE_DIR / "render_report.py"), "--date", date_iso, "--no-open"],
-            cwd=str(BASE_DIR),
-            check=False,
-        )
+        render_report.render_date(date_iso, rebuild_archive=True)
 
     return {
         "ok": True,

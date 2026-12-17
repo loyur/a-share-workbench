@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>A股复盘工作台</title>
   <link rel="stylesheet" href="/static/styles.css" />
-  <script src="/static/vendor/echarts.min.js"></script>
+  <script src="/static/vendor/echarts.min.js" defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -176,7 +176,7 @@
           <section class="card">
             <div class="card-head">
               <div class="card-title"><span class="num-badge">5</span>本月潜力个股精选（5 只 · 情绪 + 中军分层）</div>
-              <span class="tag-pill">估值 · 市值 · 逻辑 · 风险</span>
+              <span class="tag-pill">估值 · 市值 · 技术分析 · 走势概率</span>
             </div>
             <div id="potentialContainer"></div>
           </section>
@@ -397,6 +397,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js" defer></script>
 </body>
 </html>

@@ -410,24 +410,48 @@ async def get_watchlist(
     if not code_list:
         return {"items": [], "channel": manager.active_channel}
     key = f"wl:{','.join(sorted(code_list))}"
+    ttl_wl = 0.0 if force else 5.0
     try:
-        items, channel = await manager.execute(
-            "自选股监控",
-            lambda p: p.fetch_watchlist(code_list),
-            cache_key=key,
-            ttl=0.0 if force else 5.0,
-            prefer="backup",
-        )
-        if manager.mode != "backup" and manager.primary.enabled:
+        use_fuyao = manager.mode != "backup" and manager.primary.enabled
+
+        async def _fetch_fuyao_safe() -> Dict[str, Any]:
             try:
-                fq = await manager.primary.fetch_watchlist_quotes(code_list)
+                fq, _ = await manager.execute(
+                    "自选股Fuyao增强",
+                    lambda p: p.fetch_watchlist_quotes(code_list),
+                    cache_key=f"wl_fq:{key}",
+                    ttl=ttl_wl,
+                    prefer="primary",
+                )
+                return fq or {}
+            except Exception:
+                return {}
+
+        if use_fuyao:
+            (items, channel), fq = await asyncio.gather(
+                manager.execute(
+                    "自选股监控",
+                    lambda p: p.fetch_watchlist(code_list),
+                    cache_key=key,
+                    ttl=ttl_wl,
+                    prefer="backup",
+                ),
+                _fetch_fuyao_safe(),
+            )
+            if fq:
                 for it in items:
                     q = fq.get(str(it.get("code") or ""))
                     if q:
                         it.update(q)
                         channel = "fuyao+tencent_sina"
-            except Exception:
-                pass
+        else:
+            items, channel = await manager.execute(
+                "自选股监控",
+                lambda p: p.fetch_watchlist(code_list),
+                cache_key=key,
+                ttl=ttl_wl,
+                prefer="backup",
+            )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     return {
@@ -468,6 +492,7 @@ async def get_breaking_news(
     try:
         items = await news_provider.fetch_latest(limit=limit, important_only=important_only)
         if await laya_client.ensure_online():
+            pending_news: list[tuple[dict[str, Any], str, str]] = []
             for it in items:
                 if it.get("ai", {}).get("important"):
                     nid = str(it.get("id", ""))
@@ -475,23 +500,33 @@ async def get_breaking_news(
                     if cached_res is not None:
                         it["ai"].update(cached_res)
                         continue
-                    rule_sent = it["ai"].get("sentiment", "neutral")
-                    laya_res = await laya_client.decide(
-                        f"[A股突发快讯] {it['raw_text'][:260]}",
-                        "判断该突发财经快讯对A股的短线情绪影响",
-                        channel="news",
-                    )
-                    if laya_res:
-                        # Guard against literal misreading of Chinese policy easing terms like 降准/降息
-                        if rule_sent == "bull_strong" and any(k in it["raw_text"] for k in ("降准", "降息", "LPR下调")):
-                            laya_res["sentiment"] = "bull_strong"
-                            laya_res["label"] = "重大利多"
-                        if len(_laya_news_cache) >= 300:
-                            for old_k in list(_laya_news_cache.keys())[:100]:
-                                _laya_news_cache.pop(old_k, None)
-                        if nid:
-                            _laya_news_cache[nid] = dict(laya_res)
-                        it["ai"].update(laya_res)
+                    pending_news.append((it, nid, it["ai"].get("sentiment", "neutral")))
+
+            if pending_news:
+                sem = asyncio.Semaphore(3)
+
+                async def _eval_news(it: dict[str, Any]) -> dict[str, Any] | None:
+                    async with sem:
+                        return await laya_client.decide(
+                            f"[A股突发快讯] {it['raw_text'][:260]}",
+                            "判断该突发财经快讯对A股的短线情绪影响",
+                            channel="news",
+                        )
+
+                laya_results = await asyncio.gather(*[_eval_news(it) for it, _, _ in pending_news], return_exceptions=True)
+                for (it, nid, rule_sent), laya_res in zip(pending_news, laya_results):
+                    if isinstance(laya_res, Exception) or not laya_res:
+                        continue
+                    # Guard against literal misreading of Chinese policy easing terms like 降准/降息
+                    if rule_sent == "bull_strong" and any(k in it["raw_text"] for k in ("降准", "降息", "LPR下调")):
+                        laya_res["sentiment"] = "bull_strong"
+                        laya_res["label"] = "重大利多"
+                    if len(_laya_news_cache) >= 300:
+                        for old_k in list(_laya_news_cache.keys())[:100]:
+                            _laya_news_cache.pop(old_k, None)
+                    if nid:
+                        _laya_news_cache[nid] = dict(laya_res)
+                    it["ai"].update(laya_res)
         else:
             items = await ai_engine.enrich_news_with_llm(items)
 
@@ -598,19 +633,10 @@ async def scan_5m_t0_signals(
 
     laya_ok = await laya_client.ensure_online()
 
-    # 1. IM Main Contract 5m signal (uses dedicated `t0` Laya checkpoint)
+    # 1. IM Main Contract & Watchlist stocks 5m signals (并发调用 Laya 推理)
     im_sig = analyze_5m_t0_signal("IM0", "中证1000期指主力(IM)", im_bars)
-    if laya_ok and im_bars:
-        laya_im = await laya_client.decide(
-            build_5m_state_text(im_sig),
-            "5m T0 decision",
-            channel="t0",
-        )
-        if laya_im:
-            im_sig = analyze_5m_t0_signal("IM0", "中证1000期指主力(IM)", im_bars, laya_result=laya_im)
-
-    # 2. Watchlist stocks 5m signals (uses dedicated `t0` Laya checkpoint)
     stock_signals: List[Dict[str, Any]] = []
+    stock_pairs: List[tuple[str, Any, Dict[str, Any]]] = []
     focus_stock_sig: Dict[str, Any] | None = None
 
     for code, res in zip(wl_codes, stock_results):
@@ -618,14 +644,41 @@ async def scan_5m_t0_signals(
             continue
         name, bars = res
         sig = analyze_5m_t0_signal(code, name, bars)
-        if laya_ok and bars and (code == stock_code or sig["win_rate"] >= 75):
-            laya_s = await laya_client.decide(
-                build_5m_state_text(sig),
-                "5m T0 decision",
-                channel="t0",
-            )
-            if laya_s:
-                sig = analyze_5m_t0_signal(code, name, bars, laya_result=laya_s)
+        stock_pairs.append((code, bars, sig))
+
+    if laya_ok:
+        sem_t0 = asyncio.Semaphore(3)
+        t0_tasks = []
+        t0_targets: List[tuple[str, Any, Dict[str, Any]]] = []
+
+        async def _eval_t0(sig_obj: Dict[str, Any]) -> Dict[str, Any] | None:
+            async with sem_t0:
+                return await laya_client.decide(
+                    build_5m_state_text(sig_obj),
+                    "5m T0 decision",
+                    channel="t0",
+                )
+
+        if im_bars:
+            t0_targets.append(("IM0", im_bars, im_sig))
+            t0_tasks.append(_eval_t0(im_sig))
+        for code, bars, sig in stock_pairs:
+            if bars and (code == stock_code or sig["win_rate"] >= 75):
+                t0_targets.append((code, bars, sig))
+                t0_tasks.append(_eval_t0(sig))
+
+        if t0_tasks:
+            t0_results = await asyncio.gather(*t0_tasks, return_exceptions=True)
+            for (code, bars, sig), laya_res in zip(t0_targets, t0_results):
+                if isinstance(laya_res, Exception) or not laya_res:
+                    continue
+                if code == "IM0":
+                    im_sig = analyze_5m_t0_signal("IM0", "中证1000期指主力(IM)", bars, laya_result=laya_res)
+                else:
+                    updated = analyze_5m_t0_signal(code, sig.get("name", code), bars, laya_result=laya_res)
+                    sig.update(updated)
+
+    for code, _, sig in stock_pairs:
         stock_signals.append(sig)
         if code == stock_code:
             focus_stock_sig = sig

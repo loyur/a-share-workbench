@@ -10,15 +10,22 @@ A股市场每日复盘 - Tushare Pro 全量精确数据拉取、缓存与多日�
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import re
 import statistics
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover
+    httpx = None  # type: ignore[assignment]
 
 from common import (
     CACHE_DIR,
@@ -106,26 +113,50 @@ def load_token() -> str:
     return token
 
 
+_HTTP_LOCK = threading.Lock()
+_HTTP_CLIENT: Any = None
+_QUALITY_LOCK = threading.Lock()
+
+
+def _get_http_client() -> Any:
+    global _HTTP_CLIENT
+    if httpx is None:
+        return None
+    if _HTTP_CLIENT is None:
+        with _HTTP_LOCK:
+            if _HTTP_CLIENT is None:
+                _HTTP_CLIENT = httpx.Client(
+                    timeout=25.0,
+                    limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+                )
+    return _HTTP_CLIENT
+
+
 def ts_call(token: str, api_name: str, params: dict | None = None, fields: str = "", retries: int = 3) -> list[dict[str, Any]]:
-    payload = json.dumps(
-        {
-            "api_name": api_name,
-            "token": token,
-            "params": params or {},
-            "fields": fields,
-        }
-    ).encode("utf-8")
+    body_obj = {
+        "api_name": api_name,
+        "token": token,
+        "params": params or {},
+        "fields": fields,
+    }
+    client = _get_http_client()
+    payload = None if client is not None else json.dumps(body_obj).encode("utf-8")
 
     last_err = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(
-                API_URL,
-                data=payload,
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
+            if client is not None:
+                resp = client.post(API_URL, json=body_obj)
+                resp.raise_for_status()
+                res = resp.json()
+            else:
+                req = urllib.request.Request(
+                    API_URL,
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
             if res.get("code") != 0:
                 raise RuntimeError(f"Tushare API {api_name} 返回错误: code={res.get('code')}, msg={res.get('msg')}")
             data = res.get("data") or {}
@@ -153,18 +184,20 @@ def ts_call_tracked(
     try:
         rows = ts_call(token, api_name, params, fields)
         if quality is not None:
-            quality["endpoints"][tag] = {"ok": True, "rows": len(rows)}
-            if warn_if_empty and not rows:
-                quality["status"] = "degraded"
-                quality["warnings"].append(f"接口 {tag} 在当前交易日返回 0 条记录，相关统计可能偏低或缺失。")
+            with _QUALITY_LOCK:
+                quality["endpoints"][tag] = {"ok": True, "rows": len(rows)}
+                if warn_if_empty and not rows:
+                    quality["status"] = "degraded"
+                    quality["warnings"].append(f"接口 {tag} 在当前交易日返回 0 条记录，相关统计可能偏低或缺失。")
         return rows
     except Exception as exc:
         if required:
             raise
         if quality is not None:
-            quality["endpoints"][tag] = {"ok": False, "rows": 0, "error": str(exc)}
-            quality["status"] = "degraded"
-            quality["warnings"].append(f"接口 {tag} 调用失败（{exc}），已按空数据降级处理。")
+            with _QUALITY_LOCK:
+                quality["endpoints"][tag] = {"ok": False, "rows": 0, "error": str(exc)}
+                quality["status"] = "degraded"
+                quality["warnings"].append(f"接口 {tag} 调用失败（{exc}），已按空数据降级处理。")
         return []
 
 
@@ -268,11 +301,16 @@ def get_dc_index_day(
     date_str: str,
     raw_rows: list[dict[str, Any]] | None = None,
     force: bool = False,
+    memo: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
+    if not force and raw_rows is None and memo is not None and date_str in memo:
+        return memo[date_str]
     cache_path = DC_INDEX_CACHE_DIR / f"{date_str}.json"
     if not force and raw_rows is None:
         cached = _read_json(cache_path)
         if isinstance(cached, list):
+            if memo is not None:
+                memo[date_str] = cached
             return cached
     if raw_rows is None:
         raw_rows = ts_call(token, "dc_index", {"trade_date": date_str})
@@ -280,6 +318,8 @@ def get_dc_index_day(
     filtered.sort(key=lambda x: float(x["pct_change"] or 0), reverse=True)
     if filtered:
         _write_json(cache_path, filtered)
+    if memo is not None:
+        memo[date_str] = filtered
     return filtered
 
 
@@ -405,13 +445,18 @@ def backfill_history_caches(
                 print(f"WARN: backfill market_day {d} failed: {exc}", file=sys.stderr)
 
 
-def build_theme_heatmap(open_dates_10d: list[str], token: str, force: bool = False) -> dict[str, Any]:
+def build_theme_heatmap(
+    open_dates_10d: list[str],
+    token: str,
+    force: bool = False,
+    dc_memo: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     day_concepts: dict[str, dict[str, dict[str, Any]]] = {}
     tracker: dict[str, dict[str, Any]] = {}
 
     for d in open_dates_10d:
         try:
-            c_list = get_dc_index_day(token, d, force=(force and d == open_dates_10d[-1]))
+            c_list = get_dc_index_day(token, d, force=(force and d == open_dates_10d[-1]), memo=dc_memo)
         except Exception:
             c_list = []
         day_concepts[d] = {c["ts_code"]: c for c in c_list}
@@ -537,18 +582,29 @@ def main():
         if args.backfill_days > 0:
             backfill_history_caches(token, cal_map, all_open_dates, args.backfill_days, force=args.force)
 
-        # 2. 六大核心指数
+        # 2. 六大核心指数（并发拉取）
         indices_data = []
         all_a_pct_chg = None
-        for ts_code, name in CORE_INDICES:
-            rows = ts_call_tracked(
-                token,
-                "index_daily",
-                {"ts_code": ts_code, "start_date": lookback_start, "end_date": today_str},
-                required=True,
-                quality=quality,
-                label=f"index_daily:{ts_code}",
-            )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            idx_futures = [
+                (
+                    ts_code,
+                    name,
+                    pool.submit(
+                        ts_call_tracked,
+                        token,
+                        "index_daily",
+                        {"ts_code": ts_code, "start_date": lookback_start, "end_date": today_str},
+                        required=True,
+                        quality=quality,
+                        label=f"index_daily:{ts_code}",
+                    ),
+                )
+                for ts_code, name in CORE_INDICES
+            ]
+            idx_rows_list = [(ts_code, name, fut.result()) for ts_code, name, fut in idx_futures]
+
+        for ts_code, name, rows in idx_rows_list:
             rows.sort(key=lambda x: x["trade_date"])
             if not rows or rows[-1]["trade_date"] != today_str:
                 indices_data.append({"ts_code": ts_code, "name": name, "error": "当日数据暂未更新"})
@@ -604,51 +660,90 @@ def main():
                 }
             )
 
-        # 3. 全市场个股日线 + 估值指标 + 基础信息
-        stock_basic_rows = get_stock_basic(token, force=args.force)
-        basic_by_tscode = {r["ts_code"]: r for r in stock_basic_rows}
-        basic_by_symbol = {r["symbol"]: r for r in stock_basic_rows}
-        basic_by_name = {r["name"]: r for r in stock_basic_rows}
+        # 3-7. 全市场个股日线、估值、情绪池、概念、行业、资金流、自选股前置数据（并发拉取）
+        watchlist_entries = parse_watchlist_entries(WATCHLIST_PATH)
+        prev_total_amount_yi = None
+        if prev_trade_date and not args.force:
+            prev_snap = _read_json(MARKET_DAY_CACHE_DIR / f"{prev_trade_date}.json")
+            if isinstance(prev_snap, dict) and prev_snap.get("total_amount_yi") is not None:
+                prev_total_amount_yi = float(prev_snap["total_amount_yi"])
 
-        daily_today = ts_call_tracked(token, "daily", {"trade_date": today_str}, required=True, quality=quality)
-        if not daily_today:
-            raise RuntimeError(f"Tushare daily 在 {today_str} 返回空数据，可能尚未收盘更新。")
-        daily_today_map = {r["ts_code"]: r for r in daily_today}
-        daily_prev = ts_call_tracked(token, "daily", {"trade_date": prev_trade_date}, quality=quality, label="daily_prev") if prev_trade_date else []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fut_basic = pool.submit(get_stock_basic, token, force=args.force)
+            fut_daily = pool.submit(ts_call_tracked, token, "daily", {"trade_date": today_str}, required=True, quality=quality)
+            fut_daily_prev = (
+                pool.submit(ts_call_tracked, token, "daily", {"trade_date": prev_trade_date}, quality=quality, label="daily_prev")
+                if (prev_trade_date and prev_total_amount_yi is None)
+                else None
+            )
+            fut_db = pool.submit(
+                ts_call_tracked,
+                token,
+                "daily_basic",
+                {"trade_date": today_str},
+                "ts_code,turnover_rate,volume_ratio,pe_ttm,pb,total_mv,circ_mv",
+                quality=quality,
+                warn_if_empty=True,
+            )
+            fut_lu = pool.submit(ts_call_tracked, token, "limit_list_ths", {"trade_date": today_str, "limit_type": "涨停池"}, quality=quality, warn_if_empty=True, label="limit_up_ths")
+            fut_ld = pool.submit(ts_call_tracked, token, "limit_list_ths", {"trade_date": today_str, "limit_type": "跌停池"}, quality=quality, label="limit_down_ths")
+            fut_zb = pool.submit(ts_call_tracked, token, "limit_list_ths", {"trade_date": today_str, "limit_type": "炸板池"}, quality=quality, label="broken_limit_ths")
+            fut_lu_prev = (
+                pool.submit(ts_call_tracked, token, "limit_list_ths", {"trade_date": prev_trade_date, "limit_type": "涨停池"}, quality=quality, label="prev_limit_up_ths")
+                if prev_trade_date
+                else None
+            )
+            fut_dc = pool.submit(ts_call_tracked, token, "dc_index", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
+            fut_ind = pool.submit(ts_call_tracked, token, "moneyflow_ind_ths", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
+            fut_mf_dc = pool.submit(ts_call_tracked, token, "moneyflow_ind_dc", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
+            fut_lhb = pool.submit(ts_call, token, "top_list", {"trade_date": today_str}, retries=1) if watchlist_entries else None
 
-        daily_basic_rows = ts_call_tracked(
-            token,
-            "daily_basic",
-            {"trade_date": today_str},
-            "ts_code,turnover_rate,volume_ratio,pe_ttm,pb,total_mv,circ_mv",
-            quality=quality,
-            warn_if_empty=True,
-        )
-        db_map = {r["ts_code"]: r for r in daily_basic_rows}
+            stock_basic_rows = fut_basic.result()
+            basic_by_tscode = {r["ts_code"]: r for r in stock_basic_rows}
+            basic_by_symbol = {r["symbol"]: r for r in stock_basic_rows}
+            basic_by_name = {r["name"]: r for r in stock_basic_rows}
 
-        prev_total_amount_yi = sum(float(r["amount"]) for r in daily_prev if r.get("amount") is not None) / 1e5 if daily_prev else None
+            daily_today = fut_daily.result()
+            if not daily_today:
+                raise RuntimeError(f"Tushare daily 在 {today_str} 返回空数据，可能尚未收盘更新。")
+            daily_today_map = {r["ts_code"]: r for r in daily_today}
+            daily_prev = fut_daily_prev.result() if fut_daily_prev is not None else []
+            daily_basic_rows = fut_db.result()
+            db_map = {r["ts_code"]: r for r in daily_basic_rows}
+            if prev_total_amount_yi is None and daily_prev:
+                prev_total_amount_yi = sum(float(r["amount"]) for r in daily_prev if r.get("amount") is not None) / 1e5
 
-        # 4. 短线情绪周期指标（同花顺精准涨停池 / 跌停池 / 炸板池）
-        lu_today = ts_call_tracked(token, "limit_list_ths", {"trade_date": today_str, "limit_type": "涨停池"}, quality=quality, warn_if_empty=True, label="limit_up_ths")
-        ld_today = ts_call_tracked(token, "limit_list_ths", {"trade_date": today_str, "limit_type": "跌停池"}, quality=quality, label="limit_down_ths")
-        zb_today = ts_call_tracked(token, "limit_list_ths", {"trade_date": today_str, "limit_type": "炸板池"}, quality=quality, label="broken_limit_ths")
-        lu_prev = ts_call_tracked(token, "limit_list_ths", {"trade_date": prev_trade_date, "limit_type": "涨停池"}, quality=quality, label="prev_limit_up_ths") if prev_trade_date else []
+            lu_today = fut_lu.result()
+            ld_today = fut_ld.result()
+            zb_today = fut_zb.result()
+            lu_prev = fut_lu_prev.result() if fut_lu_prev is not None else []
+            dc_raw_today = fut_dc.result()
+            ind_ths = fut_ind.result()
+            mf_dc = fut_mf_dc.result()
+            lhb_rows_raw: list[dict[str, Any]] = []
+            if fut_lhb is not None:
+                try:
+                    lhb_rows_raw = fut_lhb.result()
+                except Exception:
+                    lhb_rows_raw = []
 
         today_snapshot = build_market_day_snapshot(today_str, daily_today, lu_today, ld_today, zb_today, lu_prev, all_a_pct_chg)
         _write_json(MARKET_DAY_CACHE_DIR / f"{today_str}.json", today_snapshot)
 
-        # 读取近 20 日 & 近 10 日统一口径序列
+        # 读取近 20 日 & 近 10 日统一口径序列（单次读盘复用）
         recent_20_dates = all_open_dates[-20:]
+        snap_map: dict[str, dict[str, Any]] = {}
         sentiment_series_20d = []
         for d in recent_20_dates:
-            snap = _read_json(MARKET_DAY_CACHE_DIR / f"{d}.json")
+            snap = today_snapshot if d == today_str else _read_json(MARKET_DAY_CACHE_DIR / f"{d}.json")
             if snap:
+                snap_map[d] = snap
                 sentiment_series_20d.append(snap)
 
         recent_10_dates = all_open_dates[-10:]
         turnover_10d_series = []
         for d in recent_10_dates:
-            snap = _read_json(MARKET_DAY_CACHE_DIR / f"{d}.json")
+            snap = snap_map.get(d)
             if snap:
                 turnover_10d_series.append(
                     {
@@ -706,16 +801,16 @@ def main():
             "turnover_10d": turnover_10d_series,
         }
 
-        # 5. 东方财富概念板块（按日缓存 + 本月累计 + 近10日热力图）
-        dc_raw_today = ts_call_tracked(token, "dc_index", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
-        concepts_today = get_dc_index_day(token, today_str, raw_rows=dc_raw_today, force=args.force)
+        # 5. 东方财富概念板块（按日缓存 + 内存复用 + 本月累计 + 近10日热力图）
+        dc_memo: dict[str, list[dict[str, Any]]] = {}
+        concepts_today = get_dc_index_day(token, today_str, raw_rows=dc_raw_today, force=args.force, memo=dc_memo)
 
         top10_concepts = concepts_today[:10]
         bottom5_concepts = sorted(concepts_today, key=lambda x: float(x.get("pct_change") or 0))[:5]
 
         mtd_tracker: dict[str, dict[str, Any]] = {}
         for d in month_open_dates:
-            c_d = concepts_today if d == today_str else get_dc_index_day(token, d)
+            c_d = concepts_today if d == today_str else get_dc_index_day(token, d, memo=dc_memo)
             top20_codes = {r["ts_code"] for r in c_d[:20]}
             for r in c_d:
                 code = r["ts_code"]
@@ -755,10 +850,9 @@ def main():
             for r in mtd_concepts_ranked[:15]
         ]
 
-        theme_heatmap_10d = build_theme_heatmap(recent_10_dates, token, force=args.force)
+        theme_heatmap_10d = build_theme_heatmap(recent_10_dates, token, force=args.force, dc_memo=dc_memo)
 
         # 6. 同花顺行业板块涨跌前 5
-        ind_ths = ts_call_tracked(token, "moneyflow_ind_ths", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
         ind_valid = [r for r in ind_ths if r.get("pct_change") is not None]
         ind_valid.sort(key=lambda x: float(x["pct_change"]), reverse=True)
 
@@ -776,7 +870,6 @@ def main():
         industries_bottom5 = [fmt_ind(r) for r in sorted(ind_valid, key=lambda x: float(x["pct_change"]))[:5]]
 
         # 7. 东方财富主力资金净流入前 5 / 净流出前 5
-        mf_dc = ts_call_tracked(token, "moneyflow_ind_dc", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
         mf_concepts = [
             r
             for r in mf_dc
@@ -883,29 +976,22 @@ def main():
                 pass
 
         # 10. 自选股专项数据（含成本盈亏、止盈止损预警、估值市值、未来60日解禁排雷、主力资金、龙虎榜、量价特征）
-        watchlist_entries = parse_watchlist_entries(WATCHLIST_PATH)
-        watchlist_data = []
         lhb_map: dict[str, dict[str, Any]] = {}
         mf_start = (today_dt - datetime.timedelta(days=18)).strftime("%Y%m%d")
         median_pct = market_breadth.get("median_pct_chg")
 
-        if watchlist_entries:
-            try:
-                lhb_rows = ts_call(token, "top_list", {"trade_date": today_str}, retries=1)
-                for lr in lhb_rows:
-                    code = lr.get("ts_code")
-                    if not code:
-                        continue
-                    rec = lhb_map.setdefault(code, {"net_buy_wan": 0.0, "reasons": []})
-                    if lr.get("net_amount") is not None:
-                        rec["net_buy_wan"] += float(lr["net_amount"]) / 1e4
-                    reason = str(lr.get("reason") or "").strip()
-                    if reason and reason not in rec["reasons"]:
-                        rec["reasons"].append(reason)
-                for rec in lhb_map.values():
-                    rec["net_buy_wan"] = round(rec["net_buy_wan"], 1)
-            except Exception:
-                lhb_map = {}
+        for lr in lhb_rows_raw:
+            code = lr.get("ts_code")
+            if not code:
+                continue
+            rec = lhb_map.setdefault(code, {"net_buy_wan": 0.0, "reasons": []})
+            if lr.get("net_amount") is not None:
+                rec["net_buy_wan"] += float(lr["net_amount"]) / 1e4
+            reason = str(lr.get("reason") or "").strip()
+            if reason and reason not in rec["reasons"]:
+                rec["reasons"].append(reason)
+        for rec in lhb_map.values():
+            rec["net_buy_wan"] = round(rec["net_buy_wan"], 1)
 
         def _calc_main_flow_wan(row: dict[str, Any]) -> float | None:
             keys = ("buy_lg_amount", "buy_elg_amount", "sell_lg_amount", "sell_elg_amount")
@@ -917,7 +1003,7 @@ def main():
                 return float(row["net_mf_amount"])
             return None
 
-        for entry in watchlist_entries:
+        def _fetch_one_watchlist_item(entry: dict[str, Any]) -> dict[str, Any]:
             item = entry["raw"]
             matched = None
             if entry["ts_code"] and entry["ts_code"] in basic_by_tscode:
@@ -935,15 +1021,13 @@ def main():
                             break
 
             if not matched:
-                watchlist_data.append({"input": item, "matched": False, "error": "未能匹配到 A 股上市股票，请检查名称或 6 位代码"})
-                continue
+                return {"input": item, "matched": False, "error": "未能匹配到 A 股上市股票，请检查名称或 6 位代码"}
 
             ts_code = matched["ts_code"]
             s_rows = ts_call(token, "daily", {"ts_code": ts_code, "start_date": lookback_start, "end_date": today_str})
             s_rows.sort(key=lambda x: x["trade_date"])
             if not s_rows:
-                watchlist_data.append({"input": item, "matched": True, "ts_code": ts_code, "name": matched["name"], "error": "近期无日线数据(可能停牌)"})
-                continue
+                return {"input": item, "matched": True, "ts_code": ts_code, "name": matched["name"], "error": "近期无日线数据(可能停牌)"}
             cur = s_rows[-1]
             closes = [float(r["close"]) for r in s_rows]
             ma5 = sum(closes[-5:]) / min(len(closes), 5)
@@ -960,13 +1044,17 @@ def main():
                 closes[-1], entry["take_profit_price"], entry["stop_loss_price"]
             )
 
-            floats = ts_call_tracked(
-                token,
-                "share_float",
-                {"ts_code": ts_code, "start_date": today_str, "end_date": float_end},
-                quality=quality,
-                label=f"share_float:{matched['symbol']}",
-            )
+            sf_cache_path = CACHE_DIR / "share_float" / f"{ts_code}_{today_str}.json"
+            floats = None if args.force else _read_json(sf_cache_path)
+            if not isinstance(floats, list):
+                floats = ts_call_tracked(
+                    token,
+                    "share_float",
+                    {"ts_code": ts_code, "start_date": today_str, "end_date": float_end},
+                    quality=quality,
+                    label=f"share_float:{matched['symbol']}",
+                )
+                _write_json(sf_cache_path, floats)
             upcoming_floats = [
                 {
                     "float_date": f.get("float_date"),
@@ -979,7 +1067,6 @@ def main():
             note = entry["cleaned"]
             note = note.replace(matched["name"], "").replace(matched["symbol"], "").replace(ts_code, "").strip()
 
-            # 个股主力资金流向（双接口静默降级）
             main_net_flow_wan = None
             main_net_flow_5d_wan = None
             net_mf_amount_wan = None
@@ -1024,7 +1111,6 @@ def main():
                 except Exception:
                     pass
 
-            # 量价与均线衍生特征
             high_20d = round_or_none(max(float(r["high"]) for r in s_rows[-20:]), 2)
             low_20d = round_or_none(min(float(r["low"]) for r in s_rows[-20:]), 2)
             pos_20d_pct = (
@@ -1082,60 +1168,64 @@ def main():
                 for r in s_rows[-5:]
             ]
 
-            watchlist_data.append(
-                {
-                    "input": item,
-                    "matched": True,
-                    "ts_code": ts_code,
-                    "symbol": matched["symbol"],
-                    "name": matched["name"],
-                    "industry": matched.get("industry", ""),
-                    "trade_date": cur["trade_date"],
-                    "open": round_or_none(cur.get("open"), 2),
-                    "high": round_or_none(cur.get("high"), 2),
-                    "low": round_or_none(cur.get("low"), 2),
-                    "pre_close": round_or_none(pre_close, 2),
-                    "close": round_or_none(cur["close"], 2),
-                    "pct_chg": round_or_none(cur["pct_chg"], 2),
-                    "amplitude_pct": amplitude_pct,
-                    "amount_yi": amount_yi_val,
-                    "total_mv_yi": round_or_none(float(db["total_mv"]) / 1e4, 1) if db.get("total_mv") is not None else None,
-                    "pe_ttm": round_or_none(db.get("pe_ttm"), 1),
-                    "pb": round_or_none(db.get("pb"), 2),
-                    "turnover_rate": round_or_none(db.get("turnover_rate"), 2),
-                    "volume_ratio": round_or_none(db.get("volume_ratio"), 2),
-                    "ma5": round_or_none(ma5, 2),
-                    "ma10": round_or_none(ma10, 2),
-                    "ma20": round_or_none(ma20, 2),
-                    "ma_alignment": ma_alignment,
-                    "bias_ma5_pct": bias_ma5_pct,
-                    "bias_ma20_pct": bias_ma20_pct,
-                    "pct_5d": round_or_none(pct_5d, 2),
-                    "mtd_pct": round_or_none(mtd_pct, 2),
-                    "high_20d": high_20d,
-                    "low_20d": low_20d,
-                    "pos_20d_pct": pos_20d_pct,
-                    "streak_days": streak_days,
-                    "alpha_vs_median_pct": alpha_vs_median_pct,
-                    "main_net_flow_wan": main_net_flow_wan,
-                    "main_net_flow_5d_wan": main_net_flow_5d_wan,
-                    "net_mf_amount_wan": net_mf_amount_wan,
-                    "main_net_ratio_pct": main_net_ratio_pct,
-                    "lhb": lhb_map.get(ts_code),
-                    "recent_5d": recent_5d,
-                    "cost_price": cost_price,
-                    "position": entry["position"],
-                    "pnl_pct": pnl_pct,
-                    "take_profit_price": entry["take_profit_price"],
-                    "stop_loss_price": entry["stop_loss_price"],
-                    "tp_dist_pct": tp_dist,
-                    "sl_dist_pct": sl_dist,
-                    "alert_status": alert_status,
-                    "alert_message": alert_msg,
-                    "user_note": note,
-                    "upcoming_floats": upcoming_floats,
-                }
-            )
+            return {
+                "input": item,
+                "matched": True,
+                "ts_code": ts_code,
+                "symbol": matched["symbol"],
+                "name": matched["name"],
+                "industry": matched.get("industry", ""),
+                "trade_date": cur["trade_date"],
+                "open": round_or_none(cur.get("open"), 2),
+                "high": round_or_none(cur.get("high"), 2),
+                "low": round_or_none(cur.get("low"), 2),
+                "pre_close": round_or_none(pre_close, 2),
+                "close": round_or_none(cur["close"], 2),
+                "pct_chg": round_or_none(cur["pct_chg"], 2),
+                "amplitude_pct": amplitude_pct,
+                "amount_yi": amount_yi_val,
+                "total_mv_yi": round_or_none(float(db["total_mv"]) / 1e4, 1) if db.get("total_mv") is not None else None,
+                "pe_ttm": round_or_none(db.get("pe_ttm"), 1),
+                "pb": round_or_none(db.get("pb"), 2),
+                "turnover_rate": round_or_none(db.get("turnover_rate"), 2),
+                "volume_ratio": round_or_none(db.get("volume_ratio"), 2),
+                "ma5": round_or_none(ma5, 2),
+                "ma10": round_or_none(ma10, 2),
+                "ma20": round_or_none(ma20, 2),
+                "ma_alignment": ma_alignment,
+                "bias_ma5_pct": bias_ma5_pct,
+                "bias_ma20_pct": bias_ma20_pct,
+                "pct_5d": round_or_none(pct_5d, 2),
+                "mtd_pct": round_or_none(mtd_pct, 2),
+                "high_20d": high_20d,
+                "low_20d": low_20d,
+                "pos_20d_pct": pos_20d_pct,
+                "streak_days": streak_days,
+                "alpha_vs_median_pct": alpha_vs_median_pct,
+                "main_net_flow_wan": main_net_flow_wan,
+                "main_net_flow_5d_wan": main_net_flow_5d_wan,
+                "net_mf_amount_wan": net_mf_amount_wan,
+                "main_net_ratio_pct": main_net_ratio_pct,
+                "lhb": lhb_map.get(ts_code),
+                "recent_5d": recent_5d,
+                "cost_price": cost_price,
+                "position": entry["position"],
+                "pnl_pct": pnl_pct,
+                "take_profit_price": entry["take_profit_price"],
+                "stop_loss_price": entry["stop_loss_price"],
+                "tp_dist_pct": tp_dist,
+                "sl_dist_pct": sl_dist,
+                "alert_status": alert_status,
+                "alert_message": alert_msg,
+                "user_note": note,
+                "upcoming_floats": upcoming_floats,
+            }
+
+        if watchlist_entries:
+            with ThreadPoolExecutor(max_workers=min(4, len(watchlist_entries))) as pool:
+                watchlist_data = list(pool.map(_fetch_one_watchlist_item, watchlist_entries))
+        else:
+            watchlist_data = []
 
         result = {
             "is_trading_day": True,

@@ -160,6 +160,20 @@
     });
   }
 
+  function highlightActiveDate(dateIso) {
+    const listEl = $("dateList");
+    if (!listEl) return false;
+    const items = listEl.querySelectorAll(".date-item");
+    if (!items.length) return false;
+    let found = false;
+    items.forEach((el) => {
+      const isMatch = el.dataset.date === dateIso;
+      el.classList.toggle("active", isMatch);
+      if (isMatch) found = true;
+    });
+    return found;
+  }
+
   async function loadDates(autoSelect = false) {
     const info = await api("/api/dates");
     state.datesInfo = info;
@@ -176,7 +190,9 @@
   async function loadReport(dateIso) {
     state.currentDate = dateIso;
     $("currentDateBadge").textContent = dateIso;
-    if (state.datesInfo) renderDateList(state.datesInfo);
+    if (state.datesInfo && !highlightActiveDate(dateIso)) {
+      renderDateList(state.datesInfo);
+    }
 
     const rep = await api(`/api/report/${dateIso}`);
     state.currentReport = rep;
@@ -308,6 +324,57 @@
       ? `<div class="theme-grid">${themes.slice(0, 3).map((t, i) => `<div class="theme-card rank-${i + 1}"><div style="display:flex;justify-content:space-between;align-items:center;"><strong>NO.${i + 1} ${esc(t.name)}</strong><span class="badge badge-blue">${esc(t.tag)}</span></div><div style="font-size:13px;"><strong>核心逻辑：</strong>${esc(t.logic)}</div><div style="font-size:13px;"><strong>参与节奏：</strong>${esc(t.strategy)}</div></div>`).join("")}</div>`
       : `<div class="callout">待补充 AI 主线提炼。</div>`;
 
+    // Section 5 & 6 helpers: 技术分析与预期走势概率
+    const normalizeProb = (tp) => {
+      if (!tp || typeof tp !== "object") return null;
+      const u = Number(tp.up ?? tp.rise ?? tp.bull);
+      const f = Number(tp.sideways ?? tp.flat ?? tp.oscillate ?? tp.neutral);
+      const d = Number(tp.down ?? tp.fall ?? tp.bear);
+      if ([u, f, d].some((x) => Number.isNaN(x))) return null;
+      const sum = u + f + d;
+      if (sum <= 0) return null;
+      const up = Math.max(0, Math.round((u / sum) * 100));
+      const down = Math.max(0, Math.round((d / sum) * 100));
+      const sideways = Math.max(0, 100 - up - down);
+      return { up, sideways, down };
+    };
+    const renderProbBadge = (tp) => {
+      const p = normalizeProb(tp);
+      if (!p) return "";
+      if (p.up >= p.sideways && p.up >= p.down) return `<span class="badge badge-up">看涨 ${p.up}%</span>`;
+      if (p.sideways >= p.up && p.sideways >= p.down) return `<span class="badge badge-blue">震荡 ${p.sideways}%</span>`;
+      return `<span class="badge badge-down">看跌 ${p.down}%</span>`;
+    };
+    const renderTrendProbBox = (tp, note) => {
+      const p = normalizeProb(tp);
+      if (!p) {
+        return `<div class="trend-prob-box"><div class="prob-head"><span class="prob-title">预期走势概率（3-5日）</span><span class="muted-xs">待刷新 AI 技术分析</span></div></div>`;
+      }
+      return `
+        <div class="trend-prob-box">
+          <div class="prob-head">
+            <span class="prob-title">预期走势概率（3-5日）</span>
+            <span class="prob-labels">
+              <span class="prob-up-txt">上涨 ${p.up}%</span>
+              <span class="prob-flat-txt">震荡 ${p.sideways}%</span>
+              <span class="prob-down-txt">下跌 ${p.down}%</span>
+            </span>
+          </div>
+          <div class="prob-bar" aria-label="预期走势概率条">
+            <div class="prob-seg-up" style="width:${p.up}%"></div>
+            <div class="prob-seg-flat" style="width:${p.sideways}%"></div>
+            <div class="prob-seg-down" style="width:${p.down}%"></div>
+          </div>
+          ${note ? `<div class="prob-note">${esc(note)}</div>` : ""}
+        </div>
+      `;
+    };
+    const resolveTechText = (item, fallbackMsg = "待补充技术分析") => {
+      if (item?.technical_analysis) return item.technical_analysis;
+      const legacy = [item?.technical_view, item?.capital_view, item?.comment].filter(Boolean).join(" ");
+      return legacy || fallbackMsg;
+    };
+
     // Section 5: Potential Stocks
     const pots = ana.potential_stocks || [];
     if (pots.length) {
@@ -315,8 +382,9 @@
         <div class="stock-card">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
             <div><strong>${esc(s.name)}</strong> <span class="muted-xs">${esc(s.symbol)}</span></div>
-            <div style="display:flex;align-items:center;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <button class="mini-btn btn-jump-intraday" data-code="${esc(s.symbol)}" data-name="${esc(s.name)}" title="切到盘中看分时">📈 看分时</button>
+              ${renderProbBadge(s.trend_prob)}
               <span class="badge ${(s.tier || "").includes("情绪") ? "badge-up" : "badge-blue"}">${esc(s.tier)}</span>
             </div>
           </div>
@@ -328,7 +396,8 @@
             <span>PE <b>${s.pe_ttm ?? "-"}</b></span>
           </div>
           <div style="font-size:13px;"><strong>入选逻辑：</strong>${esc(s.logic)}</div>
-          <div class="stock-risk">风险提示：${esc(s.risk)}</div>
+          <div class="stock-tech"><strong>技术分析：</strong>${esc(resolveTechText(s, "待刷新技术面拆解"))}</div>
+          ${renderTrendProbBox(s.trend_prob, s.trend_note)}
         </div>
       `).join("")}</div>`;
     } else {
@@ -340,12 +409,6 @@
     // Section 6: Watchlist
     const wcMap = Object.fromEntries((ana.watchlist_comments || []).map((x) => [x.symbol, x]));
     const wl = data.watchlist || [];
-    const signalCls = (sig) => {
-      if (!sig) return "badge-signal-neutral";
-      if (sig.includes("偏强") || sig.includes("低吸")) return "badge-signal-bull";
-      if (sig.includes("警戒") || sig.includes("减仓")) return "badge-signal-warn";
-      return "badge-signal-neutral";
-    };
     const fmtFlow = (wan) => {
       if (wan === null || wan === undefined || Number.isNaN(Number(wan))) return null;
       const n = Number(wan);
@@ -378,14 +441,9 @@
           const levelsBox = (wc.support_level != null || wc.resistance_level != null)
             ? `<div class="wl-levels"><span>参考支撑：<b>${wc.support_level != null ? fmtNum(wc.support_level) : "-"}</b></span><span>参考压力：<b>${wc.resistance_level != null ? fmtNum(wc.resistance_level) : "-"}</b></span></div>`
             : "";
-          const detailBody = (wc.technical_view || wc.capital_view)
-            ? `<div class="wl-ai-sections">
-                ${wc.technical_view ? `<div class="wl-ai-block"><strong>技术量价：</strong>${esc(wc.technical_view)}</div>` : ""}
-                ${wc.capital_view ? `<div class="wl-ai-block"><strong>资金筹码：</strong>${esc(wc.capital_view)}</div>` : ""}
-                ${wc.comment ? `<div class="wl-ai-block"><strong>综合点评：</strong>${esc(wc.comment)}</div>` : ""}
-              </div>`
-            : `<div style="font-size:13px;"><strong>点评：</strong>${esc(wc.comment || "待补充 AI 个股点评")}</div>`;
-          const riskBox = wc.risk_points ? `<div class="wl-ai-risk"><strong>风险提示：</strong>${esc(wc.risk_points)}</div>` : "";
+          const techBody = `<div class="stock-tech"><strong>技术分析：</strong>${esc(resolveTechText(wc, "待补充 AI 技术分析"))}</div>`;
+          const probBox = renderTrendProbBox(wc.trend_prob, wc.trend_note);
+          const userNoteBox = w.user_note ? `<div class="wl-user-note">备注：${esc(w.user_note)}</div>` : "";
           const metaLine = (wc.engine || wc.updated_at)
             ? `<div class="wl-ai-meta"><span>引擎：${esc(wc.engine || "AI 复盘")}</span><span>${esc(wc.updated_at || "")}</span></div>`
             : "";
@@ -395,8 +453,8 @@
                 <div><strong>${esc(w.name)}</strong> <span class="muted-xs">${esc(w.symbol)}</span></div>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <button class="mini-btn btn-jump-intraday" data-code="${esc(w.symbol)}" data-name="${esc(w.name)}" title="切到盘中看分时">📈 看分时</button>
-                  <button class="mini-btn btn-wl-ai-one" data-code="${esc(w.symbol)}" title="单独刷新该股 AI 点评">✨ 点评</button>
-                  ${wc.action_signal ? `<span class="badge ${signalCls(wc.action_signal)}">${esc(wc.action_signal)}</span>` : ""}
+                  <button class="mini-btn btn-wl-ai-one" data-code="${esc(w.symbol)}" title="单独刷新该股技术分析">✨ 点评</button>
+                  ${renderProbBadge(wc.trend_prob)}
                   <span class="badge ${(w.pct_chg || 0) >= 0 ? "badge-up" : "badge-down"}">${esc(wc.status_tag || w.industry)}</span>
                 </div>
               </div>
@@ -412,9 +470,9 @@
               ${levelsBox}
               ${alertBox}
               ${floatBox}
-              ${detailBody}
-              <div class="stock-risk">操作建议：${esc(wc.suggestion || w.user_note || "-")}</div>
-              ${riskBox}
+              ${techBody}
+              ${userNoteBox}
+              ${probBox}
               ${metaLine}
             </div>
           `;
@@ -990,6 +1048,9 @@
     } catch (_) {
       nextMs = 30000;
     }
+    if (document.hidden && nextMs === 30000) {
+      nextMs = 60000;
+    }
     state.autoSyncPollTimer = setTimeout(pollAutoSyncStatus, nextMs);
   }
 
@@ -1100,8 +1161,19 @@
       btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
     });
 
+    let resizeTimer = null;
     window.addEventListener("resize", () => {
-      Object.values(state.charts).forEach((c) => c && c.resize());
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        Object.values(state.charts).forEach((c) => c && c.resize());
+      }, 120);
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        clearTimeout(state.autoSyncPollTimer);
+        state.autoSyncPollTimer = setTimeout(pollAutoSyncStatus, 400);
+      }
     });
 
     initWlAutocomplete();

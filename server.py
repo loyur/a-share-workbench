@@ -7,6 +7,8 @@ A股市场每日复盘工作台 - FastAPI 本地后端服务
 
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 import os
@@ -55,12 +57,39 @@ from watchlist_ai import (
     save_ai_config,
 )
 from ai_review import generate_full_review
+import render_report
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 JOBS_LOCK = threading.Lock()
 JOBS: dict[str, dict[str, Any]] = {}
 ACTIVE_SYNC_JOB_ID: str | None = None
+
+_SERVER_CACHE_LOCK = threading.Lock()
+_STOCK_BASIC_CACHE: dict[str, tuple[tuple[bool, int, int], dict[str, Any]]] = {}
+_SEARCH_DAY_CACHE: dict[
+    tuple[str, str, str],
+    tuple[tuple[tuple[bool, int, int], ...], list[tuple[str, dict[str, Any]]]],
+] = {}
+
+
+def _file_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+def _prune_jobs(max_finished: int = 50) -> None:
+    """在 JOBS_LOCK 持有期间调用：清理超出上限的已完成任务，防止长期运行内存增长"""
+    finished_ids = [
+        jid for jid, j in JOBS.items()
+        if jid != ACTIVE_SYNC_JOB_ID and j.get("status") in ("done", "error")
+    ]
+    if len(finished_ids) > max_finished:
+        for old_id in finished_ids[: len(finished_ids) - max_finished]:
+            JOBS.pop(old_id, None)
 
 
 def _validate_date(date_iso: str) -> str:
@@ -231,15 +260,26 @@ class IntradayProcessManager:
     def is_available(self) -> bool:
         return (INTRADAY_DIR / "app" / "main.py").exists()
 
+    def _is_port_open(self, port: int, timeout: float = 0.12) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+                return True
+        except Exception:
+            return False
+
     def is_online(self, port: int | None = None) -> bool:
         p = port or self._port
+        if not self._is_port_open(p):
+            return False
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{p}/api/channels/status", timeout=1.2) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{p}/api/channels/status", timeout=1.0) as resp:
                 return resp.status == 200
         except Exception:
             return False
 
     def is_laya_online(self) -> bool:
+        if not self._is_port_open(8790):
+            return False
         try:
             with urllib.request.urlopen("http://127.0.0.1:8790/health", timeout=0.8) as resp:
                 return resp.status == 200
@@ -302,13 +342,17 @@ class IntradayProcessManager:
         raise RuntimeError("盘中工作台后端启动超时（15s）")
 
     def status(self) -> dict[str, Any]:
-        online = self.is_online(self._port)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_online = pool.submit(self.is_online, self._port)
+            fut_laya = pool.submit(self.is_laya_online)
+            online = fut_online.result()
+            laya_online = fut_laya.result()
         return {
             "intraday_exists": self.is_available(),
             "intraday_online": online,
             "intraday_port": self._port if online else None,
             "intraday_managed": self._managed,
-            "laya_online": self.is_laya_online(),
+            "laya_online": laya_online,
         }
 
     def shutdown_if_managed(self) -> None:
@@ -483,6 +527,9 @@ def _run_batch_sync_thread(
             append_log(f"=== [{idx}/{total}] {d_iso} ({action}) ===")
 
             steps: list[tuple[str, list[str]]] = []
+            render_cmd = [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]
+            if total > 1:
+                render_cmd.append("--skip-archive")
             if action == "fetch_ai_render":
                 fetch_cmd = [py, str(BASE_DIR / "fetch_data.py"), "--date", d_compact]
                 if backfill_20d_cache and not did_backfill:
@@ -493,15 +540,15 @@ def _run_batch_sync_thread(
                     steps.append(("云端AI复盘", [py, str(BASE_DIR / "ai_review.py"), "--date", d_iso, "--mode", "full", "--no-render"]))
                 elif ai_mode == "watchlist":
                     steps.append(("自选AI点评", [py, str(BASE_DIR / "watchlist_ai.py"), "--date", d_iso, "--no-render"]))
-                steps.append(("渲染报告", [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]))
+                steps.append(("渲染报告", render_cmd))
             elif action == "ai_render":
                 if ai_mode == "full":
                     steps.append(("云端AI复盘", [py, str(BASE_DIR / "ai_review.py"), "--date", d_iso, "--mode", "full", "--no-render"]))
                 elif ai_mode == "watchlist":
                     steps.append(("自选AI点评", [py, str(BASE_DIR / "watchlist_ai.py"), "--date", d_iso, "--no-render"]))
-                steps.append(("渲染报告", [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]))
+                steps.append(("渲染报告", render_cmd))
             elif action == "render_only":
-                steps.append(("渲染报告", [py, str(BASE_DIR / "render_report.py"), "--date", d_iso, "--no-open"]))
+                steps.append(("渲染报告", render_cmd))
 
             day_ok = True
             for phase_label, cmd in steps:
@@ -533,6 +580,11 @@ def _run_batch_sync_thread(
                 fail_cnt += 1
             set_progress(idx, d_iso, "完成" if day_ok else "失败", ok_cnt, fail_cnt)
 
+        if total > 1 and ok_cnt > 0:
+            try:
+                render_report.rebuild_archive_index()
+            except Exception as exc:
+                append_log(f"WARN: rebuild_archive_index failed: {exc}")
         append_log(f"=== 批量补齐完成：成功 {ok_cnt} 天，失败 {fail_cnt} 天 ===")
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "error" if (ok_cnt == 0 and fail_cnt > 0) else "done"
@@ -596,6 +648,7 @@ def _start_sync_missing_job(
                 "total": (existing.get("progress") or {}).get("total", len(existing.get("dates") or [])),
                 "dates": list(existing.get("dates") or []),
             }
+        _prune_jobs()
         ACTIVE_SYNC_JOB_ID = job_id
         JOBS[job_id] = {
             "job_id": job_id,
@@ -827,6 +880,95 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
             "ai_prompt": build_ai_review_prompt(date_iso),
         }
 
+    def _get_search_day_entries(dp: Path, d_iso: str) -> list[tuple[str, dict[str, Any]]]:
+        ana_p = DATA_DIR / f"{d_iso}_analysis.json"
+        note_p = NOTES_DIR / f"{d_iso}.md"
+        cache_key = (str(dp), str(ana_p), str(note_p))
+        sig = (_file_sig(dp), _file_sig(ana_p), _file_sig(note_p))
+        with _SERVER_CACHE_LOCK:
+            cached = _SEARCH_DAY_CACHE.get(cache_key)
+            if cached and cached[0] == sig:
+                return cached[1]
+
+        ana_obj = _read_json(ana_p) or {}
+        data_obj = _read_json(dp) or {}
+        note_txt = note_p.read_text(encoding="utf-8") if sig[2][0] else ""
+        entries: list[tuple[str, dict[str, Any]]] = []
+
+        hl = ana_obj.get("market_headline", "")
+        if hl:
+            entries.append((hl.lower(), {"date": d_iso, "source": "市场定调", "title": hl, "snippet": hl}))
+
+        for n in ana_obj.get("major_news", []):
+            blob = f"{n.get('title', '')} {n.get('summary', '')} {n.get('market_impact', '')}".lower()
+            entries.append((blob, {"date": d_iso, "source": "财经要闻", "title": n.get("title", ""), "snippet": (n.get("summary") or "")[:90]}))
+
+        for t in ana_obj.get("monthly_top3_themes", []):
+            blob = f"{t.get('name', '')} {t.get('logic', '')} {t.get('strategy', '')}".lower()
+            entries.append((blob, {"date": d_iso, "source": "核心主线", "title": t.get("name", ""), "snippet": (t.get("logic") or "")[:90]}))
+
+        for s in ana_obj.get("potential_stocks", []):
+            blob = f"{s.get('name', '')} {s.get('symbol', '')} {s.get('logic', '')} {s.get('technical_analysis', '')} {s.get('trend_note', '')}".lower()
+            entries.append((blob, {"date": d_iso, "source": "潜力精选", "title": f"{s.get('name')} ({s.get('symbol')})", "snippet": (s.get("technical_analysis") or s.get("logic") or "")[:90]}))
+
+        for wc in ana_obj.get("watchlist_comments", []):
+            blob = " ".join(
+                str(wc.get(k) or "")
+                for k in ("name", "symbol", "status_tag", "technical_analysis", "trend_note", "technical_view", "capital_view", "comment")
+            ).lower()
+            nm = wc.get("name") or wc.get("symbol") or ""
+            tag = wc.get("status_tag") or ""
+            entries.append((
+                blob,
+                {
+                    "date": d_iso,
+                    "source": "自选点评",
+                    "title": f"{nm} ({wc.get('symbol', '')}) · {tag}".strip(" ·"),
+                    "snippet": (wc.get("technical_analysis") or wc.get("comment") or wc.get("technical_view") or "")[:90],
+                },
+            ))
+
+        for c in data_obj.get("concepts_top10", []):
+            blob = f"{c.get('name', '')} {c.get('leading', '')}".lower()
+            entries.append((blob, {"date": d_iso, "source": "概念前10", "title": f"{c.get('name')} ({c.get('pct_change')}%)", "snippet": f"领涨：{c.get('leading', '-')}"}))
+
+        if note_txt:
+            entries.append((note_txt.lower(), {"date": d_iso, "source": "复盘日记", "title": f"{d_iso} 日记", "snippet": note_txt.strip()[:90]}))
+
+        with _SERVER_CACHE_LOCK:
+            if len(_SEARCH_DAY_CACHE) > 400:
+                _SEARCH_DAY_CACHE.clear()
+            _SEARCH_DAY_CACHE[cache_key] = (sig, entries)
+        return entries
+
+    def _get_stock_basic_index() -> dict[str, Any]:
+        sb_path = CACHE_DIR / "stock_basic.json"
+        key = str(sb_path)
+        sig = _file_sig(sb_path)
+        with _SERVER_CACHE_LOCK:
+            cached = _STOCK_BASIC_CACHE.get(key)
+            if cached and cached[0] == sig:
+                return cached[1]
+        cache = _read_json(sb_path) or {}
+        rows = cache.get("rows") or []
+        idx = {
+            "rows": rows,
+            "by_sym": {r.get("symbol"): r for r in rows},
+            "by_name": {r.get("name"): r for r in rows},
+            "search_rows": [
+                (
+                    str(r.get("symbol", "")).lower(),
+                    str(r.get("name", "")).lower(),
+                    str(r.get("industry", "")).lower(),
+                    r,
+                )
+                for r in rows
+            ],
+        }
+        with _SERVER_CACHE_LOCK:
+            _STOCK_BASIC_CACHE[key] = (sig, idx)
+        return idx
+
     @app.get("/api/search")
     def search_reports(q: str = Query(..., min_length=1)):
         kw = q.strip().lower()
@@ -837,70 +979,20 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
         data_files = sorted(DATA_DIR.glob("????-??-??.json"), reverse=True)
         for dp in data_files:
             d_iso = dp.stem
-            ana_obj = _read_json(DATA_DIR / f"{d_iso}_analysis.json") or {}
-            data_obj = _read_json(dp) or {}
-            note_p = NOTES_DIR / f"{d_iso}.md"
-            note_txt = note_p.read_text(encoding="utf-8") if note_p.exists() else ""
-
-            hl = ana_obj.get("market_headline", "")
-            if kw in hl.lower():
-                results.append({"date": d_iso, "source": "市场定调", "title": hl, "snippet": hl})
-
-            for n in ana_obj.get("major_news", []):
-                blob = f"{n.get('title', '')} {n.get('summary', '')} {n.get('market_impact', '')}"
-                if kw in blob.lower():
-                    results.append({"date": d_iso, "source": "财经要闻", "title": n.get("title", ""), "snippet": (n.get("summary") or "")[:90]})
-
-            for t in ana_obj.get("monthly_top3_themes", []):
-                blob = f"{t.get('name', '')} {t.get('logic', '')} {t.get('strategy', '')}"
-                if kw in blob.lower():
-                    results.append({"date": d_iso, "source": "核心主线", "title": t.get("name", ""), "snippet": (t.get("logic") or "")[:90]})
-
-            for s in ana_obj.get("potential_stocks", []):
-                blob = f"{s.get('name', '')} {s.get('symbol', '')} {s.get('logic', '')}"
-                if kw in blob.lower():
-                    results.append({"date": d_iso, "source": "潜力精选", "title": f"{s.get('name')} ({s.get('symbol')})", "snippet": (s.get("logic") or "")[:90]})
-
-            for wc in ana_obj.get("watchlist_comments", []):
-                blob = " ".join(
-                    str(wc.get(k) or "")
-                    for k in ("name", "symbol", "status_tag", "action_signal", "technical_view", "capital_view", "comment", "suggestion")
-                )
-                if kw in blob.lower():
-                    nm = wc.get("name") or wc.get("symbol") or ""
-                    sig = wc.get("action_signal") or wc.get("status_tag") or ""
-                    results.append(
-                        {
-                            "date": d_iso,
-                            "source": "自选点评",
-                            "title": f"{nm} ({wc.get('symbol', '')}) · {sig}".strip(" ·"),
-                            "snippet": (wc.get("comment") or wc.get("suggestion") or "")[:90],
-                        }
-                    )
-
-            for c in data_obj.get("concepts_top10", []):
-                blob = f"{c.get('name', '')} {c.get('leading', '')}"
-                if kw in blob.lower():
-                    results.append({"date": d_iso, "source": "概念前10", "title": f"{c.get('name')} ({c.get('pct_change')}%)", "snippet": f"领涨：{c.get('leading', '-')}"})
-
-            if note_txt and kw in note_txt.lower():
-                results.append({"date": d_iso, "source": "复盘日记", "title": f"{d_iso} 日记", "snippet": note_txt.strip()[:90]})
-
-            if len(results) >= 40:
-                break
+            for blob, item in _get_search_day_entries(dp, d_iso):
+                if kw in blob:
+                    results.append(item)
+                    if len(results) >= 40:
+                        return {"query": q, "results": results[:40]}
 
         return {"query": q, "results": results[:40]}
 
     @app.get("/api/stocks/search")
     def search_stocks(q: str = Query(..., min_length=1)):
         kw = q.strip().lower()
-        cache = _read_json(CACHE_DIR / "stock_basic.json") or {}
-        rows = cache.get("rows") or []
+        idx = _get_stock_basic_index()
         matched = []
-        for r in rows:
-            sym = str(r.get("symbol", "")).lower()
-            name = str(r.get("name", "")).lower()
-            ind = str(r.get("industry", "")).lower()
+        for sym, name, ind, r in idx["search_rows"]:
             if sym.startswith(kw) or kw in name or kw in ind:
                 matched.append(r)
                 if len(matched) >= 15:
@@ -910,10 +1002,9 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
     @app.get("/api/watchlist")
     def get_watchlist():
         entries = parse_watchlist_entries(WATCHLIST_PATH)
-        cache = _read_json(CACHE_DIR / "stock_basic.json") or {}
-        rows = cache.get("rows") or []
-        by_sym = {r.get("symbol"): r for r in rows}
-        by_name = {r.get("name"): r for r in rows}
+        idx = _get_stock_basic_index()
+        by_sym = idx["by_sym"]
+        by_name = idx["by_name"]
 
         latest_data = None
         latest_date = None
@@ -1057,6 +1148,7 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
         ai_mode = _resolve_ai_mode(body.ai_mode, body.run_watchlist_ai)
         job_id = uuid.uuid4().hex[:10]
         with JOBS_LOCK:
+            _prune_jobs()
             JOBS[job_id] = {
                 "job_id": job_id,
                 "date_iso": date_iso,
@@ -1106,8 +1198,8 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
             return dict(job)
 
     @app.get("/api/tasks/{job_id}/stream")
-    def stream_task(job_id: str):
-        def event_gen():
+    async def stream_task(job_id: str):
+        async def event_gen():
             idx = 0
             while True:
                 with JOBS_LOCK:
@@ -1126,7 +1218,7 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
                 if status in ("done", "error"):
                     yield f"data: {json.dumps({'type': 'status', 'status': status, 'error': err}, ensure_ascii=False)}\n\n"
                     return
-                time.sleep(0.25)
+                await asyncio.sleep(0.15)
 
         return StreamingResponse(event_gen(), media_type="text/event-stream")
 

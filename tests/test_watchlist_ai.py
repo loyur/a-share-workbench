@@ -206,22 +206,41 @@ class WatchlistAiTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_extract_json_payload(self) -> None:
-        raw = '<think>分析中...</think>\n```json\n{"watchlist_comments": [{"symbol": "300840", "action_signal": "偏强持有"}]}\n```'
+        raw = '<think>分析中...</think>\n```json\n{"watchlist_comments": [{"symbol": "300840", "status_tag": "多头排列"}]}\n```'
         parsed = watchlist_ai._extract_json_payload(raw)
         self.assertEqual(parsed["watchlist_comments"][0]["symbol"], "300840")
+
+    def test_normalize_trend_prob(self) -> None:
+        fb = {"up": 35, "sideways": 40, "down": 25}
+        p1 = watchlist_ai.normalize_trend_prob({"up": 0.5, "sideways": 0.3, "down": 0.2}, fb)
+        self.assertEqual(p1, {"up": 50, "sideways": 30, "down": 20})
+        p2 = watchlist_ai.normalize_trend_prob({"rise": "60%", "flat": 30, "fall": 30}, fb)
+        self.assertEqual(sum(p2.values()), 100)
+        self.assertGreater(p2["up"], p2["down"])
+        p3 = watchlist_ai.normalize_trend_prob({"up": -1, "sideways": 0, "down": 0}, fb)
+        self.assertEqual(p3, fb)
 
     def test_rule_comment_scenarios(self) -> None:
         day = _sample_day_data()
         c1 = watchlist_ai._generate_rule_comment(day["watchlist"][0], day, "2026-12-16 20:00:00")
-        self.assertEqual(c1["action_signal"], "偏强持有")
+        self.assertNotIn("action_signal", c1)
+        self.assertNotIn("suggestion", c1)
+        self.assertNotIn("risk_points", c1)
         self.assertIsNotNone(c1["support_level"])
         self.assertIsNotNone(c1["resistance_level"])
-        self.assertIn("主力资金净流入", c1["capital_view"])
+        self.assertIn("多头排列", c1["technical_analysis"])
+        self.assertIn("主力净流入", c1["technical_analysis"])
+        self.assertEqual(sum(c1["trend_prob"].values()), 100)
+        self.assertTrue(c1["trend_note"])
 
         c2 = watchlist_ai._generate_rule_comment(day["watchlist"][1], day, "2026-12-16 20:00:00")
-        self.assertEqual(c2["action_signal"], "警戒防守")
-        self.assertIn("限售股解禁", c2["risk_points"])
-        self.assertIn("止损", c2["suggestion"])
+        self.assertNotIn("action_signal", c2)
+        self.assertNotIn("suggestion", c2)
+        self.assertNotIn("risk_points", c2)
+        self.assertIn("空头排列", c2["technical_analysis"])
+        self.assertEqual(sum(c2["trend_prob"].values()), 100)
+        self.assertGreater(c1["trend_prob"]["up"], c2["trend_prob"]["up"])
+        self.assertGreater(c2["trend_prob"]["down"], c1["trend_prob"]["down"])
 
     def test_generate_merge_and_integrity(self) -> None:
         date_iso = "2026-12-16"
@@ -267,21 +286,29 @@ class WatchlistAiTests(unittest.TestCase):
 
     def test_render_html_and_markdown_compat(self) -> None:
         day = _sample_day_data()
-        # 旧版 4 字段 + 新版细化字段混合测试
+        # 历史旧版字段 + 新版技术分析/走势概率字段混合测试
         ana = {
             "market_headline": "测试",
             "watchlist_comments": [
-                {"symbol": "300840", "status_tag": "均线多头", "comment": "旧版点评", "suggestion": "旧版建议"},
+                {"symbol": "300840", "status_tag": "均线多头", "comment": "旧版点评", "suggestion": "旧版建议", "risk_points": "旧版风险"},
                 watchlist_ai._generate_rule_comment(day["watchlist"][1], day, "2026-12-16 20:00:00"),
             ],
         }
         html_out = render_report.render_html(day, ana, has_analysis=True)
         self.assertIn("旧版点评", html_out)
-        self.assertIn("警戒防守", html_out)
+        self.assertIn("技术分析", html_out)
+        self.assertIn("预期走势概率", html_out)
         self.assertIn("参考支撑", html_out)
+        self.assertNotIn("操作建议：", html_out)
+        self.assertNotIn("风险提示：", html_out)
+        self.assertNotIn("旧版建议", html_out)
+        self.assertNotIn("旧版风险", html_out)
         md_out = render_report.render_markdown(day, ana, has_analysis=True)
         self.assertIn("主力净流 +320.5万", md_out)
-        self.assertIn("[警戒防守]", md_out)
+        self.assertIn("**技术分析**：", md_out)
+        self.assertIn("**预期走势概率**：", md_out)
+        self.assertNotIn("**建议**：", md_out)
+        self.assertNotIn("**风险**：", md_out)
 
     def test_server_ai_endpoints_and_search(self) -> None:
         date_iso = "2026-12-16"
@@ -307,16 +334,53 @@ class WatchlistAiTests(unittest.TestCase):
             self.assertEqual(saved_cfg["tushare_token"], "keep_me")
             self.assertEqual(saved_cfg["ai_review"]["gemini_api_key"], "secret-gemini-9876")
 
-        with mock.patch.object(watchlist_ai.subprocess, "run") as mock_sub:
+        with mock.patch.object(watchlist_ai.render_report, "render_date") as mock_render:
             r_ai = client.post(f"/api/watchlist/ai-review/{date_iso}", json={"provider": "rule"})
             self.assertEqual(r_ai.status_code, 200)
             self.assertEqual(r_ai.json()["count"], 2)
-            self.assertTrue(mock_sub.called)
+            self.assertTrue(mock_render.called)
 
         r_search = client.get("/api/search?q=绿岛风")
         self.assertEqual(r_search.status_code, 200)
         sources = [x["source"] for x in r_search.json()["results"]]
         self.assertIn("自选点评", sources)
+
+    def test_mtime_caches_refresh_on_update(self) -> None:
+        date_iso = "2026-12-16"
+        data_p = self.data_dir / f"{date_iso}.json"
+        ana_p = self.data_dir / f"{date_iso}_analysis.json"
+        sb_p = self.cache_dir / "stock_basic.json"
+
+        data_p.write_text(json.dumps(_sample_day_data(date_iso), ensure_ascii=False), encoding="utf-8")
+        res1 = common.check_data_integrity(5)
+        item1 = next(x for x in res1["items"] if x["date"] == date_iso)
+        self.assertFalse(item1["has_analysis"])
+
+        # 写入 _analysis.json 后应感知文件变化并刷新缓存
+        ana_p.write_text(json.dumps({"market_headline": "新大盘定调"}, ensure_ascii=False), encoding="utf-8")
+        res2 = common.check_data_integrity(5)
+        item2 = next(x for x in res2["items"] if x["date"] == date_iso)
+        self.assertTrue(item2["has_analysis"])
+        self.assertEqual(item2["headline"], "新大盘定调")
+
+        # 测试 /api/stocks/search 缓存命中及文件更新后刷新
+        sb_p.write_text(json.dumps({"rows": [{"symbol": "300840", "name": "酷特智能", "industry": "服饰"}]}, ensure_ascii=False), encoding="utf-8")
+        app = server.create_app()
+        client = TestClient(app)
+        self.assertEqual(len(client.get("/api/stocks/search?q=300840").json()["items"]), 1)
+        sb_p.write_text(
+            json.dumps(
+                {
+                    "rows": [
+                        {"symbol": "300840", "name": "酷特智能", "industry": "服饰"},
+                        {"symbol": "301043", "name": "绿岛风", "industry": "通用设备"},
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(len(client.get("/api/stocks/search?q=绿岛风").json()["items"]), 1)
 
 
 if __name__ == "__main__":

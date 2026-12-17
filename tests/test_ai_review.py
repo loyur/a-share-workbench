@@ -152,11 +152,11 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
             "index_forecasts": [{"name": "上证指数", "stance": "震荡", "comment": "守稳均线"}],
             "monthly_top3_themes": [{"name": "光通信", "tag": "主线", "logic": "资金聚焦", "strategy": "低吸"}],
             "potential_stocks": [
-                {"name": "错误名字", "symbol": "002268", "tier": "短线龙头", "close": 999.0, "logic": "2连板", "risk": "高位波动"},
-                {"name": "海光信息", "symbol": "688041", "tier": "趋势中军", "logic": "放量走强", "risk": "大盘缩量"},
+                {"name": "错误名字", "symbol": "002268", "tier": "短线龙头", "close": 999.0, "logic": "2连板", "technical_analysis": "连板放量突破", "trend_prob": {"up": 55, "sideways": 25, "down": 20}, "trend_note": "高换手分歧承接"},
+                {"name": "海光信息", "symbol": "688041", "tier": "趋势中军", "logic": "放量走强", "technical_analysis": "均线多头推升", "trend_prob": {"up": 60, "sideways": 25, "down": 15}},
             ],
             "watchlist_comments": [
-                {"symbol": "300840", "action_signal": "偏强持有", "status_tag": "多头", "support_level": 14.0, "resistance_level": 15.2, "comment": "逆势走稳", "suggestion": "持有观察"}
+                {"symbol": "300840", "status_tag": "多头", "support_level": 14.0, "resistance_level": 15.2, "technical_analysis": "逆势走稳，均线多头排列", "trend_prob": {"up": 58, "sideways": 27, "down": 15}, "trend_note": "站稳14元看高一线"}
             ],
             "tomorrow_events": ["关注成交量变化"],
         }
@@ -168,14 +168,23 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["engine"], "OpenAI兼容 (deepseek-flash)")
         ana = json.loads((self.data_dir / f"{date_iso}_analysis.json").read_text(encoding="utf-8"))
-        # 候选池精确数值强制回填
+        # 候选池精确数值强制回填，且为技术分析+走势概率结构
         p0 = next(x for x in ana["potential_stocks"] if x["symbol"] == "002268")
         self.assertEqual(p0["name"], "电科网安")
         self.assertEqual(p0["close"], 22.51)
+        self.assertNotIn("risk", p0)
+        self.assertEqual(sum(p0["trend_prob"].values()), 100)
+        self.assertIn("连板放量突破", p0["technical_analysis"])
         # 6大指数全部补齐
         self.assertEqual(len(ana["index_forecasts"]), 6)
         # 2只自选股全部补齐（含未被LLM输出的301043）
         self.assertEqual(len(ana["watchlist_comments"]), 2)
+        for wc in ana["watchlist_comments"]:
+            self.assertNotIn("action_signal", wc)
+            self.assertNotIn("suggestion", wc)
+            self.assertNotIn("risk_points", wc)
+            self.assertEqual(sum(wc["trend_prob"].values()), 100)
+            self.assertTrue(wc["technical_analysis"])
         self.assertTrue(common.has_full_market_analysis(ana))
 
     def test_generate_full_review_non_trading_and_fallback(self) -> None:
@@ -210,10 +219,11 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
         # 1. 测试 POST /api/ai/review/{date_iso}
         with mock.patch.object(ai_review, "_fetch_today_flash_news", return_value=[]):
             with mock.patch.object(watchlist_ai, "call_configured_llm", return_value=(None, "内置量化规则引擎（兜底）", None)):
-                with mock.patch.object(ai_review.subprocess, "run"):
+                with mock.patch.object(ai_review.render_report, "render_date") as mock_render:
                     r_ai = client.post("/api/ai/review/2026-12-16", json={})
         self.assertEqual(r_ai.status_code, 200)
         self.assertTrue(r_ai.json()["ok"])
+        self.assertTrue(mock_render.called)
 
         # 此时 2026-12-16 还缺 html 报告，2026-12-15 为 missing_all
         with mock.patch.object(server, "_run_batch_sync_thread") as mock_batch:
