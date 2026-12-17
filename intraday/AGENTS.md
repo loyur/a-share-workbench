@@ -2,6 +2,8 @@
 
 本文件用于指导 **Google Jules** 及其他 AI 编程 Agent 在本仓库中安全、高效地进行自主迭代。
 
+> 本目录是统一桌面工作台的盘中子模块：仓库根目录 `desktop_app.pyw` + `server.py`（`IntradayProcessManager`）负责按需托管本服务，修改启动方式 / 端口（8787）/ 路由时需同步检查根目录的托管逻辑与 `web/shell.html`。
+
 ## 1. 项目概览
 
 - **核心技术栈**：Python + FastAPI + Uvicorn + HTTPX（主应用依赖见 `requirements.txt`）；前端为 `static/` 下的原生静态页面。
@@ -16,7 +18,7 @@
 
 1. **严禁提交大文件与本地运行时数据**：`models/`（约 1.94 GB 权重）、`.venv-laya/`、`data/`（SQLite 经验库与 K 线数据）均已加入 `.gitignore`，不得取消忽略或强行提交。
 2. **保持离线可测**：云端环境（如 Jules 虚拟机）可能无法访问国内实时行情接口（同花顺扶摇/腾讯/新浪），且无本地 RTX 3060 GPU 与 `127.0.0.1:8790` Laya 服务。所有新增测试必须使用 mock / 离线夹具，不能依赖外网实时行情或 GPU。
-3. **不破坏双击一键启动**：任何依赖变更都必须同步更新 `requirements.txt`，并保证 Windows 下 `start.bat` 启动流程不受破坏。
+3. **不破坏双击一键启动**：任何依赖变更都必须同步更新 `requirements.txt`，并保证根目录 `desktop_app.pyw` 统一启动与 Windows 下 `intraday/start.bat` 单独调试流程均不受破坏。
 4. **不在代码中硬编码密钥或绝对路径**：路径统一基于 `Path(__file__).resolve().parent.parent`。
 
 ## 3. 本地 / 云端验证命令

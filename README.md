@@ -24,7 +24,7 @@ a-share-workbench/
 └── intraday/                # 盘中实时盯盘与本地 Laya RL 训练引擎
     ├── app/providers/       # 同花顺扶摇官方 API（fuyao.py）+ 腾讯/新浪分流防封（backup.py）+ 期货/快讯
     ├── app/analytics/       # 多空评分、5分钟 T+0、微观盘口、Laya 推理适配与经验库增量微调
-    ├── scripts/             # Laya 本地推理服务（8790）、RLCD 微调脚本、静默启动脚本
+    ├── scripts/             # Laya 本地推理服务（8790）、RLCD 微调脚本、Colab 数据打包脚本
     ├── notebooks/           # Google Colab GPU 一键微调笔记本
     ├── static/              # 零构建盘中看板前端
     └── tests/               # 离线单元测试（Mock / 夹具，不依赖外网与 GPU）

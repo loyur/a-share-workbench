@@ -508,7 +508,7 @@
     const bar = document.getElementById("stockMicroBar");
     if (!bar) return;
     if (!micro || !micro.available || !micro.summary) {
-      const hint = micro?.summary?.detail || "暂无逐笔微观数据（需主通道东财数据）";
+      const hint = micro?.summary?.detail || "暂无逐笔微观数据（腾讯逐笔接口暂未返回）";
       bar.innerHTML = `<span class="badge badge-neutral">逐笔透视</span><span class="muted">${escapeHtml(hint)}</span>`;
       return;
     }

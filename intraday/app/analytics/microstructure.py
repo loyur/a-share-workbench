@@ -21,7 +21,7 @@ def analyze_intraday_microstructure(
     flow_series: List[Dict[str, Any]],
     trend_points: Optional[List[Dict[str, Any]]] = None,
     pre_close: float = 0.0,
-    tick_source: str = "eastmoney",
+    tick_source: str = "tencent",
     flow_stale: bool = False,
 ) -> Dict[str, Any]:
     """
