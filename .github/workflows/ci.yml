@@ -19,7 +19,11 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r intraday/requirements.txt
 
-      - name: Run offline unit tests
+      - name: Syntax check root workbench
+        run: python -m py_compile common.py fetch_data.py render_report.py server.py desktop_app.pyw
+
+      - name: Run intraday offline unit tests
+        working-directory: intraday
         run: python -m unittest discover -s tests -v

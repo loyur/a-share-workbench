@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A股全天候工作台</title>
+  <style>
+    :root {
+      --bg: #070d19;
+      --bar: #0f172a;
+      --surface: #182235;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --border: #263248;
+      --accent: #3b82f6;
+      --accent-bg: rgba(59, 130, 246, 0.16);
+      --up: #ef4444;
+      --ok: #22c55e;
+    }
+    html[data-theme="light"] {
+      --bg: #f1f5f9;
+      --bar: #ffffff;
+      --surface: #f8fafc;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #cbd5e1;
+      --accent: #2563eb;
+      --accent-bg: #eff6ff;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .shell-bar {
+      height: 44px;
+      background: var(--bar);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .shell-left { display: flex; align-items: center; gap: 10px; }
+    .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--up); box-shadow: 0 0 8px var(--up); }
+    .shell-title { font-size: 14px; font-weight: 700; letter-spacing: 0.2px; }
+    .session-tag {
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .shell-tabs {
+      display: flex;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 2px;
+      gap: 4px;
+    }
+    .shell-tab {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      padding: 4px 14px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .shell-tab:hover { color: var(--text); }
+    .shell-tab.active {
+      background: var(--accent);
+      color: #fff;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.35);
+    }
+    .shell-right { display: flex; align-items: center; gap: 8px; }
+    .engine-pill {
+      font-size: 11.5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .engine-pill.online { color: var(--ok); border-color: rgba(34, 197, 94, 0.4); }
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .shell-stage { position: relative; flex: 1; min-height: 0; }
+    .pane { position: absolute; inset: 0; display: none; }
+    .pane.active { display: block; }
+    iframe { width: 100%; height: 100%; border: none; display: block; background: var(--bg); }
+    .loading-mask {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: var(--bg);
+      color: var(--text);
+      z-index: 10;
+    }
+    .loading-mask.hidden { display: none; }
+    .spinner {
+      width: 28px; height: 28px;
+      border: 3px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <header class="shell-bar">
+    <div class="shell-left">
+      <span class="dot-live"></span>
+      <span class="shell-title">A股全天候工作台</span>
+      <span id="sessionTag" class="session-tag">检测时段...</span>
+    </div>
+    <nav class="shell-tabs">
+      <button id="tabIntraday" class="shell-tab" title="Alt+1">📈 盘中实时盯盘</button>
+      <button id="tabReview" class="shell-tab" title="Alt+2">📊 盘后深度复盘</button>
+    </nav>
+    <div class="shell-right">
+      <span id="engineStatus" class="engine-pill">盘中引擎待机 (0显存)</span>
+      <button id="btnShellTheme" class="icon-btn" title="切换深浅色主题">☀</button>
+    </div>
+  </header>
+
+  <main class="shell-stage">
+    <section id="paneIntraday" class="pane">
+      <div id="intradayLoading" class="loading-mask">
+        <div class="spinner"></div>
+        <div id="intradayLoadingText">正在唤醒盘中实时盯盘服务与本地 Laya 引擎...</div>
+      </div>
+      <iframe id="intradayFrame"></iframe>
+    </section>
+    <section id="paneReview" class="pane">
+      <iframe id="reviewFrame"></iframe>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const state = {
+        activeTab: "review",
+        theme: localStorage.getItem("ashare_theme") || "dark",
+        intradayLoaded: false,
+        intradayOrigin: "",
+        reviewLoaded: false,
+        pendingStock: null,
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function applyTheme(t) {
+        state.theme = t;
+        localStorage.setItem("ashare_theme", t);
+        document.documentElement.setAttribute("data-theme", t);
+        $("btnShellTheme").textContent = t === "dark" ? "☀" : "🌙";
+        const rf = $("reviewFrame").contentWindow;
+        if (rf) rf.postMessage({ type: "set-theme", theme: t }, "*");
+      }
+
+      function ensureReviewLoaded(dateIso = "") {
+        if (!state.reviewLoaded) {
+          const q = new URLSearchParams({ embedded: "1" });
+          if (dateIso) q.set("date", dateIso);
+          $("reviewFrame").src = `/review?${q.toString()}`;
+          state.reviewLoaded = true;
+        } else if (dateIso) {
+          $("reviewFrame").contentWindow?.postMessage({ type: "select-date", date: dateIso }, "*");
+        }
+      }
+
+      async function ensureIntradayLoaded() {
+        if (state.intradayLoaded) {
+          $("intradayFrame").contentWindow?.postMessage({ type: "visibility", active: true }, "*");
+          if (state.pendingStock) {
+            $("intradayFrame").contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, "*");
+            state.pendingStock = null;
+          }
+          return;
+        }
+        $("intradayLoading").classList.remove("hidden");
+        $("intradayLoadingText").textContent = "正在启动盘中双通道行情服务 (8787)...";
+        try {
+          const res = await fetch("/api/workbench/intraday/ensure", { method: "POST" });
+          const info = await res.json();
+          if (!res.ok || !info.url) throw new Error(info.detail || "启动失败");
+          state.intradayOrigin = info.url;
+          const badge = $("engineStatus");
+          badge.textContent = info.laya_online ? "盘中在线 · Laya已就绪" : "盘中在线 · Laya按需待机";
+          badge.classList.add("online");
+
+          const q = new URLSearchParams({
+            embedded: "1",
+            review_api: window.location.origin,
+          });
+          const frame = $("intradayFrame");
+          frame.onload = () => {
+            $("intradayLoading").classList.add("hidden");
+            frame.contentWindow?.postMessage({ type: "visibility", active: state.activeTab === "intraday" }, "*");
+            if (state.pendingStock) {
+              setTimeout(() => {
+                frame.contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, "*");
+                state.pendingStock = null;
+              }, 350);
+            }
+          };
+          frame.src = `${info.url}/?${q.toString()}`;
+          state.intradayLoaded = true;
+        } catch (err) {
+          $("intradayLoadingText").textContent = `盘中服务启动失败：${err.message}`;
+        }
+      }
+
+      async function switchTab(tab, opts = {}) {
+        state.activeTab = tab;
+        $("tabIntraday").classList.toggle("active", tab === "intraday");
+        $("tabReview").classList.toggle("active", tab === "review");
+        $("paneIntraday").classList.toggle("active", tab === "intraday");
+        $("paneReview").classList.toggle("active", tab === "review");
+
+        if (tab === "intraday") {
+          if (opts.stock) state.pendingStock = { code: opts.stock, name: opts.name || "" };
+          await ensureIntradayLoaded();
+        } else {
+          if (state.intradayLoaded) {
+            $("intradayFrame").contentWindow?.postMessage({ type: "visibility", active: false }, "*");
+          }
+          ensureReviewLoaded(opts.date || "");
+        }
+      }
+
+      window.shellFocus = (opts = {}) => {
+        const tab = opts.tab || (opts.date ? "review" : state.activeTab);
+        switchTab(tab, opts);
+      };
+
+      window.addEventListener("message", async (e) => {
+        const msg = e.data || {};
+        if (msg.type === "open-intraday-stock" && msg.code) {
+          await switchTab("intraday", { stock: msg.code, name: msg.name || "" });
+        } else if (msg.type === "watchlist-updated") {
+          if (state.intradayLoaded) {
+            try {
+              const res = await fetch("/api/watchlist");
+              const data = await res.json();
+              $("intradayFrame").contentWindow?.postMessage({ type: "sync-watchlist", items: data.items || [] }, "*");
+            } catch (_) {}
+          }
+        } else if (msg.type === "intraday-watchlist-changed") {
+          if (state.reviewLoaded) {
+            $("reviewFrame").contentWindow?.postMessage({ type: "reload-watchlist" }, "*");
+          }
+        } else if (msg.type === "note-appended") {
+          if (state.reviewLoaded) {
+            $("reviewFrame").contentWindow?.postMessage({ type: "reload-note", date: msg.date }, "*");
+          }
+        }
+      });
+
+      $("tabIntraday").onclick = () => switchTab("intraday");
+      $("tabReview").onclick = () => switchTab("review");
+      $("btnShellTheme").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
+
+      window.addEventListener("keydown", (e) => {
+        if (e.altKey && e.key === "1") { e.preventDefault(); switchTab("intraday"); }
+        if (e.altKey && e.key === "2") { e.preventDefault(); switchTab("review"); }
+      });
+
+      async function init() {
+        applyTheme(state.theme);
+        const params = new URLSearchParams(window.location.search);
+        const reqTab = params.get("tab");
+        const reqDate = params.get("date") || "";
+        const reqStock = params.get("stock") || "";
+
+        try {
+          const st = await (await fetch("/api/workbench/status")).json();
+          $("sessionTag").textContent = st.session_label || "就绪";
+          if (st.intraday_online) {
+            const b = $("engineStatus");
+            b.textContent = st.laya_online ? "盘中在线 · Laya已就绪" : "盘中在线";
+            b.classList.add("online");
+          }
+          const initialTab = reqTab || (reqDate ? "review" : st.recommended_tab || "review");
+          await switchTab(initialTab, { date: reqDate, stock: reqStock });
+        } catch (_) {
+          await switchTab(reqTab || "review", { date: reqDate, stock: reqStock });
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

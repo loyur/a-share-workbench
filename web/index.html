@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A股复盘工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/echarts.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Toolbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btnToggleSidebar" class="icon-btn" title="折叠/展开日期栏">☰</button>
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">A股复盘工作台</span>
+          <span id="currentDateBadge" class="date-pill">-</span>
+        </div>
+      </div>
+
+      <div class="topbar-search">
+        <input id="globalSearchInput" type="search" placeholder="检索历史题材、个股、要闻或日记（回车）..." />
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnCopyPrompt" class="btn btn-ghost" title="复制当前日期 AI 复盘提示词">复制AI提示词</button>
+        <button id="btnOpenTasks" class="btn btn-primary">补跑 / 拉数</button>
+        <button id="btnOpenWatchlist" class="btn btn-ghost">自选股管理</button>
+        <button id="btnToggleNote" class="btn btn-ghost">复盘日记</button>
+        <button id="btnTheme" class="icon-btn" title="切换深浅色主题">☀</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Left Sidebar: Dates & Integrity -->
+      <aside id="sidebar" class="sidebar">
+        <div id="integrityBox" class="integrity-box hidden"></div>
+        <div class="sidebar-head">
+          <span>历史复盘日期</span>
+          <button id="btnRefreshDates" class="mini-btn" title="刷新列表">↻</button>
+        </div>
+        <div id="dateList" class="date-list"></div>
+      </aside>
+
+      <!-- Main Dashboard -->
+      <main id="mainContent" class="main-content">
+        <div id="emptyState" class="empty-state hidden">
+          <h2>暂无该日复盘数据</h2>
+          <p>请点击右上角「补跑 / 拉数」拉取当日行情数据，或从左侧选择其他交易日。</p>
+          <button id="btnQuickFetch" class="btn btn-primary">立即拉取该日数据</button>
+        </div>
+        <div id="dashboard" class="dashboard hidden">
+          <div id="bannerZone" class="banner-zone"></div>
+
+          <!-- Hero -->
+          <section class="hero-card">
+            <div class="hero-top">
+              <div>
+                <h1 id="heroTitle">A股市场每日复盘</h1>
+                <p id="heroHeadline" class="hero-sub">-</p>
+              </div>
+              <div id="heroDateCn" class="hero-date">-</div>
+            </div>
+            <div class="hero-body">
+              <div id="heroStats" class="hero-stats"></div>
+              <div class="hero-chart-box">
+                <div class="chart-title-sm">近 10 日全 A 成交额（柱）与涨跌幅中位数（线）</div>
+                <div id="chartTurnover" class="chart-sm"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Core Quant Charts: Sentiment 20d & Theme Heatmap 10d -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">★</span>情绪周期曲线与题材轮动热力图</div>
+              <div class="tab-group">
+                <button class="tab-btn active" data-sent-mode="effect">赚钱效应（封板率/溢价/中位数）</button>
+                <button class="tab-btn" data-sent-mode="counts">涨跌停/炸板家数</button>
+              </div>
+            </div>
+            <div class="quant-grid">
+              <div class="sub-panel">
+                <div class="sub-panel-title">近 20 日短线情绪周期轨迹</div>
+                <div id="chartSentiment" class="chart-md"></div>
+              </div>
+              <div class="sub-panel">
+                <div class="sub-panel-title">近 10 日核心题材轮动热力图（点击题材可全局检索）</div>
+                <div id="chartHeatmap" class="chart-md"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Section 1: 6 Core Indices -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">1</span>六大核心指数走势与未来 5 日预判</div>
+              <span class="tag-pill">含近 20 日走势 · MA5/MA10/MA20</span>
+            </div>
+            <div id="indicesCards" class="indices-grid"></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>指数</th><th>成交额 / 量变</th><th>均线状态</th><th>未来 5 个交易日预判</th></tr></thead>
+                <tbody id="indicesTableBody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Section 2: News -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">2</span>每日重磅财经政策与板块要闻</div>
+              <span class="tag-pill">宏观 · 产业 · 盘后 · 外围</span>
+            </div>
+            <div id="newsContainer"></div>
+          </section>
+
+          <!-- Section 3: Sentiment & Moneyflow -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">3</span>短线情绪明细与主力资金流向</div>
+              <span class="tag-pill">同花顺涨跌停池 · 东财主力资金</span>
+            </div>
+            <div id="sentimentGrid" class="sentiment-grid"></div>
+            <div class="hb-section">
+              <div class="muted-xs" style="margin-bottom:6px;"><strong>今日高标连板梯队：</strong></div>
+              <div id="highBoardWrap" class="hb-wrap"></div>
+            </div>
+            <div class="two-col-eq">
+              <div class="sub-panel">
+                <div class="sub-panel-title"><span class="badge badge-up">主力净流入前 5</span> 概念资金风向</div>
+                <table><thead><tr><th>板块</th><th>涨跌幅</th><th>主力净流入</th><th>净占比</th></tr></thead><tbody id="mfTopBody"></tbody></table>
+              </div>
+              <div class="sub-panel">
+                <div class="sub-panel-title"><span class="badge badge-down">主力净流出前 5</span> 资金兑现方向</div>
+                <table><thead><tr><th>板块</th><th>涨跌幅</th><th>主力净流出</th><th>净占比</th></tr></thead><tbody id="mfBotBody"></tbody></table>
+              </div>
+            </div>
+          </section>
+
+          <!-- Section 4: Themes & Industries -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">4</span>题材/行业涨跌榜与本月前三核心主线</div>
+              <span id="monthDaysTag" class="tag-pill">-</span>
+            </div>
+            <div id="indTopStrip" class="strip-row"></div>
+            <div id="indBotStrip" class="strip-row"></div>
+            <div class="two-col-rank">
+              <div class="sub-panel">
+                <div class="sub-panel-title"><span class="badge badge-up">涨幅前 10</span> 今日领涨概念</div>
+                <ul id="conceptsTopList" class="rank-list"></ul>
+              </div>
+              <div class="sub-panel">
+                <div class="sub-panel-title"><span class="badge badge-down">跌幅前 5</span> 今日领跌概念</div>
+                <ul id="conceptsBotList" class="rank-list"></ul>
+              </div>
+            </div>
+            <div class="sub-title">本月累计涨幅领跑概念</div>
+            <div id="mtdStrip" class="strip-row"></div>
+            <div class="sub-title">本月核心龙头题材前三建议</div>
+            <div id="themesContainer"></div>
+          </section>
+
+          <!-- Section 5: Potential Stocks -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">5</span>本月潜力个股精选（5 只 · 情绪 + 中军分层）</div>
+              <span class="tag-pill">估值 · 市值 · 逻辑 · 风险</span>
+            </div>
+            <div id="potentialContainer"></div>
+          </section>
+
+          <!-- Section 6: Watchlist -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">6</span>自选股专项监控（含盈亏、止盈止损预警与解禁排雷）</div>
+              <button id="btnEditWlInline" class="mini-btn">编辑自选股</button>
+            </div>
+            <div id="watchlistContainer"></div>
+          </section>
+
+          <!-- Section 7: Backtest & Tomorrow Events -->
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title"><span class="num-badge">7</span>历史推荐跟踪与次日事件前瞻</div>
+              <span class="tag-pill">胜率闭环 · 盘前日历</span>
+            </div>
+            <div id="prevReviewBox"></div>
+            <div class="sub-title">近 5 个交易日潜力股推荐回测</div>
+            <div id="backtestContainer"></div>
+            <div class="sub-title" style="margin-top:14px;">下一交易日重点关注与事件前瞻</div>
+            <div id="eventsContainer"></div>
+          </section>
+        </div>
+      </main>
+
+      <!-- Right Drawer: Daily Review Note -->
+      <aside id="noteDrawer" class="note-drawer hidden">
+        <div class="drawer-head">
+          <div>
+            <strong>每日复盘日记</strong>
+            <div id="noteDateLabel" class="muted-xs">-</div>
+          </div>
+          <div class="drawer-actions">
+            <button id="btnInsertTpl" class="mini-btn" title="插入复盘模板">模板</button>
+            <button id="btnSaveNote" class="btn btn-primary btn-sm">保存</button>
+            <button id="btnCloseNote" class="mini-btn">✕</button>
+          </div>
+        </div>
+        <textarea id="noteEditor" placeholder="记录今日买卖得失、情绪观察、自选股操作计划与明日应对预案（Ctrl+S 保存）..."></textarea>
+        <div id="noteStatus" class="note-status">已同步</div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Modal: Watchlist Manager -->
+  <div id="modalWatchlist" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <h3>自选股与预警线管理（双向同步 watchlist.md）</h3>
+        <button class="mini-btn modal-close" data-close="modalWatchlist">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="wl-add-bar">
+          <div class="autocomplete-wrap">
+            <input id="wlSearchInput" type="text" placeholder="输入股票代码或简称添加（如 300840 或 酷特智能）..." autocomplete="off" />
+            <div id="wlSearchDropdown" class="autocomplete-list hidden"></div>
+          </div>
+          <button id="btnAddWlManual" class="btn btn-ghost">添加空行</button>
+        </div>
+        <div class="table-wrap" style="max-height:380px;overflow:auto;">
+          <table class="wl-edit-table">
+            <thead>
+              <tr>
+                <th>名称</th><th>代码</th><th>成本价</th><th>仓位</th><th>止盈价</th><th>止损价</th><th>备注</th><th>最新/状态</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="wlEditBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <label class="chk-label"><input id="chkRefreshAfterWl" type="checkbox" checked /> 保存后立即刷新当前日期自选行情</label>
+        <div>
+          <button class="btn btn-ghost modal-close" data-close="modalWatchlist">取消</button>
+          <button id="btnSaveWatchlist" class="btn btn-primary">保存到 watchlist.md</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Tasks / Backfill -->
+  <div id="modalTasks" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>一键拉数与历史补跑控制</h3>
+        <button class="mini-btn modal-close" data-close="modalTasks">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <label>目标日期</label>
+          <input id="taskDateInput" type="date" />
+        </div>
+        <div id="taskMissingChips" class="chips-row"></div>
+        <div class="form-row">
+          <label>执行模式</label>
+          <select id="taskModeSelect">
+            <option value="fetch_and_render">拉取当日行情并渲染报告（推荐）</option>
+            <option value="backfill_20d">回填近 20 日情绪曲线/热力图缓存 + 渲染</option>
+            <option value="render_only">仅重新渲染（不重新拉 Tushare 接口）</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label class="chk-label"><input id="taskForceCheck" type="checkbox" /> 强制刷新当日缓存</label>
+        </div>
+        <div class="log-box" id="taskLogBox">等待执行...</div>
+      </div>
+      <div class="modal-foot">
+        <span id="taskStatusBadge" class="tag-pill">空闲</span>
+        <div>
+          <button class="btn btn-ghost modal-close" data-close="modalTasks">关闭</button>
+          <button id="btnStartTask" class="btn btn-primary">开始执行</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Global Search Results -->
+  <div id="modalSearch" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="searchModalTitle">全局检索结果</h3>
+        <button class="mini-btn modal-close" data-close="modalSearch">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="searchResultsList" class="search-results"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

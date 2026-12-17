@@ -1,3 +1,24 @@
+# Secrets & local environment config
+config.json
+.env
+.env.*
+!.env.example
+
+# Personal watchlist, notes, data, reports & generated artifacts
+watchlist.md
+notes/
+data/
+reports/
+最新复盘.html
+历史复盘目录.html
+
+# Desktop shell & runtime logs
+.run.lock
+.desktop_server.json
+.desktop_app.log
+logs/
+*.log
+
 # Python caches & virtual environments
 __pycache__/
 *.py[cod]
@@ -8,7 +29,7 @@ venv/
 env/
 .pytest_cache/
 
-# Model weights & checkpoints (too large for Git; manage via local disk / Google Drive / Colab)
+# Model weights, checkpoints & databases
 models/
 *.safetensors
 *.bin
@@ -16,19 +37,11 @@ models/
 *.pth
 *.ckpt
 *.onnx
-
-# Local runtime databases, market caches, personal labels & training splits
-data/
 *.db
 *.db-shm
 *.db-wal
 *.sqlite
 *.sqlite3
-
-# Secrets & local environment config
-.env
-.env.*
-!.env.example
 
 # OS & editor artifacts
 .DS_Store
@@ -36,4 +49,3 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
-*.log

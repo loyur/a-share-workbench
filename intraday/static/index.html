@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A股当日多空走势与资金方向工作台</title>
+  <link rel="stylesheet" href="/static/css/style.css?v=20261214a" />
+  <script src="/static/js/echarts.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-logo">A</div>
+        <div>
+          <div class="brand-title">A股当日多空与资金方向工作台</div>
+          <div class="brand-sub">
+            <span id="sessionBadge" class="badge badge-neutral">加载中...</span>
+            <span id="aiEngineBadge" class="badge badge-info">Laya检测中</span>
+            <span id="lastUpdateText" class="muted">更新时间 --:--:--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="channel-bar">
+        <div class="channel-pill" id="activeChannelPill">
+          <span class="dot dot-ok" id="activeChannelDot"></span>
+          <span id="activeChannelLabel">主通道初始化...</span>
+        </div>
+        <div class="segmented" id="modeSegmented" title="智能混动：同花顺 Fuyao 官方指数/涨跌停/快讯 + 腾讯新浪分时/逐笔/资金">
+          <button data-mode="auto" class="active">智能混动</button>
+          <button data-mode="primary">同花顺 Fuyao</button>
+          <button data-mode="backup">仅腾讯+新浪</button>
+        </div>
+        <button id="probeBtn" class="btn btn-ghost" title="立即探测主备双通道连通性与延迟">探测通道</button>
+      </div>
+
+      <div class="refresh-bar">
+        <button id="alertToggleBtn" class="btn btn-ghost" title="开启/关闭盘中异动声音与弹窗预警">预警：关</button>
+        <button id="exportBtn" class="btn btn-ghost" title="导出当日多空与资金复盘 Markdown 快照">导出复盘</button>
+        <select id="refreshInterval" class="select-ctrl" title="自动刷新频率">
+          <option value="5000">每 5 秒刷新</option>
+          <option value="10000" selected>每 10 秒刷新</option>
+          <option value="30000">每 30 秒刷新</option>
+          <option value="0">暂停自动刷新</option>
+        </select>
+        <button id="refreshNowBtn" class="btn btn-primary">立即刷新</button>
+      </div>
+    </header>
+
+    <!-- Toast Container -->
+    <div id="toastContainer" class="toast-container"></div>
+
+    <!-- Breaking News Detail Modal -->
+    <div id="newsModal" class="news-modal hidden" role="dialog" aria-modal="true">
+      <div class="news-modal-backdrop" id="newsModalBackdrop"></div>
+      <div class="news-modal-card">
+        <div class="news-modal-head">
+          <div id="newsModalMeta" class="news-modal-meta"></div>
+          <button id="newsModalClose" class="btn btn-ghost btn-sm" title="关闭 (Esc)">✕</button>
+        </div>
+        <div id="newsModalTitle" class="news-modal-title"></div>
+        <div id="newsModalBody" class="news-modal-body"></div>
+        <div class="news-modal-foot">
+          <div id="newsModalReason" class="news-modal-reason"></div>
+          <div id="newsModalFeedback" class="fb-group"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Error Banner -->
+    <div id="errorBanner" class="error-banner hidden"></div>
+
+    <!-- Core Indices Strip -->
+    <section class="indices-grid" id="indicesGrid"></section>
+
+    <!-- Top 8 Broad-Based ETF Full-Market Net Subscription Strip -->
+    <section class="etf-panel" id="etfSection">
+      <div class="etf-panel-head">
+        <div class="header-left-group">
+          <span class="card-title">八大宽基 ETF · 全市场总净申购额估算</span>
+          <span id="etfTotalNetBadge" class="badge badge-neutral">合计 --</span>
+        </div>
+        <span id="etfBasisHint" class="muted">科创50 / 创业板 / 沪深300 / 中证1000 / 中证A500 / 中证500 / 中证2000 / 上证50 全市场汇总（点击看龙头分时）</span>
+      </div>
+      <div class="etf-grid" id="etfGrid"></div>
+    </section>
+
+    <!-- Horizontal Breaking News Bar (3 items per row, manual scroll, auto-refresh) -->
+    <section class="news-ticker-bar" id="newsTickerSection">
+      <div class="news-ticker-left">
+        <div class="ticker-left-top">
+          <span class="dot dot-err ticker-pulse"></span>
+          <span class="ticker-brand">7×24快讯</span>
+        </div>
+        <div class="ticker-left-ctrls">
+          <div class="segmented segmented-xs" id="newsFilterTabs">
+            <button data-important="true" class="active">突发</button>
+            <button data-important="false">全部</button>
+          </div>
+          <div class="ticker-nav-btns">
+            <button id="newsPrevBtn" class="ticker-nav-btn" title="向左翻看最新快讯">‹</button>
+            <button id="newsNextBtn" class="ticker-nav-btn" title="向右翻看更早快讯">›</button>
+          </div>
+        </div>
+      </div>
+      <div class="news-ticker-viewport" id="newsTickerViewport" title="支持鼠标滚轮或点击左右箭头手工翻看">
+        <div class="news-ticker-track" id="newsTickerTrack">
+          <div class="ticker-item muted">正在拉取最新财经突发快讯...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 1: Bull/Bear Gauge + Breadth/Signals + Capital Flow Breakdown -->
+    <section class="grid-3">
+      <!-- Bull/Bear Score -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">当日多空情绪量化</span>
+          <span id="regimeBadge" class="badge badge-neutral">--</span>
+        </div>
+        <div class="gauge-wrap">
+          <div id="sentimentGauge" class="chart-gauge"></div>
+          <div id="regimeSummary" class="regime-summary">正在计算当日多空状态...</div>
+        </div>
+        <div class="dim-list" id="dimensionsList"></div>
+      </div>
+
+      <!-- Market Breadth & Style Radar -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">市场广度与量能预测</span>
+          <span id="turnoverBadge" class="muted">两市成交额 --</span>
+        </div>
+        <div class="forecast-strip">
+          <span id="projectedTurnoverText" class="muted">全天预测 --</span>
+          <span id="vsYesterdayBadge" class="badge badge-neutral">较昨日 --</span>
+        </div>
+        <div class="breadth-box">
+          <div class="breadth-nums">
+            <span class="up-text">上涨 <strong id="upCount">--</strong></span>
+            <span class="flat-text">平盘 <strong id="flatCount">--</strong></span>
+            <span class="down-text">下跌 <strong id="downCount">--</strong></span>
+          </div>
+          <div class="breadth-bar">
+            <div id="barUp" class="bar-up" style="width: 50%"></div>
+            <div id="barFlat" class="bar-flat" style="width: 5%"></div>
+            <div id="barDown" class="bar-down" style="width: 45%"></div>
+          </div>
+          <div class="breadth-sub" id="breadthSub">
+            <span>涨停 <strong id="limitUp" class="up-text">--</strong></span>
+            <span>跌停 <strong id="limitDown" class="down-text">--</strong></span>
+            <span>风格：<strong id="styleLabel">--</strong></span>
+          </div>
+        </div>
+        <div class="signal-list" id="signalList"></div>
+      </div>
+
+      <!-- Capital Flow Structure -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">两市主力资金结构</span>
+          <span id="recent15mBadge" class="badge badge-neutral">近15分 --</span>
+        </div>
+        <div class="flow-kpis">
+          <div class="kpi-item">
+            <div class="kpi-label">主力净流入（超大+大单）</div>
+            <div class="kpi-value" id="kpiMainFlow">--</div>
+          </div>
+          <div class="kpi-item">
+            <div class="kpi-label">超大单净流入</div>
+            <div class="kpi-value" id="kpiSuperFlow">--</div>
+          </div>
+        </div>
+        <div id="flowBarChart" class="chart-flow-bar"></div>
+        <div id="flowNote" class="muted small-note"></div>
+      </div>
+    </section>
+
+    <!-- Row 2: Dual Intraday Resonance Charts (IM0 vs Stock/ETF, with fused 5m High-Sell / Low-Buy) -->
+    <section class="grid-2" id="intradaySection">
+      <!-- Left: Fixed IM Futures Main Contract Intraday -->
+      <div class="card intraday-card">
+        <div class="card-header intraday-header">
+          <div class="header-left-group">
+            <span class="card-title">IM 期指主力 (IM0)</span>
+            <span id="indexTrendSubtitle" class="muted">IM0 加载中...</span>
+          </div>
+          <div id="imT0HeaderInfo" class="t0-header-info">
+            <span class="badge badge-neutral">5m监控中</span>
+          </div>
+        </div>
+        <div class="legend-row">
+          <div class="legend-hint">
+            <span class="legend-item"><i class="sw sw-price"></i>IM分时</span>
+            <span class="legend-item"><i class="sw sw-avg"></i>均价</span>
+            <span class="legend-item"><i class="sw sw-main"></i>两市主力(亿)</span>
+            <span class="legend-item"><i class="sw sw-super"></i>超大单(亿)</span>
+          </div>
+          <div id="imT0HistoryBar" class="t0-inline-history"></div>
+        </div>
+        <div id="indexTrendChart" class="chart-intraday-dual"></div>
+      </div>
+
+      <!-- Right: Stock / ETF Intraday -->
+      <div class="card intraday-card">
+        <div class="card-header intraday-header">
+          <div class="header-left-group">
+            <span class="card-title">个股 / ETF 分时</span>
+            <select id="stockTrendSelect" class="select-ctrl select-sm" title="选择自选股或热门ETF"></select>
+            <form id="quickStockForm" class="inline-form">
+              <input id="quickStockInput" type="text" maxlength="8" placeholder="6位代码" style="width:84px;" />
+            </form>
+            <span id="stockTrendSubtitle" class="muted">--</span>
+          </div>
+          <div id="stockT0HeaderInfo" class="t0-header-info">
+            <span class="badge badge-neutral">5m监控中</span>
+          </div>
+        </div>
+        <div class="legend-row">
+          <div class="legend-hint">
+            <span class="legend-item"><i class="sw sw-price"></i>个股分时</span>
+            <span class="legend-item"><i class="sw sw-avg"></i>均价</span>
+            <span class="legend-item"><i class="sw sw-main"></i>主力(万)</span>
+            <span class="legend-item"><i class="sw sw-super"></i>超大单(万)</span>
+            <span class="legend-item"><i class="sw sw-micro-buy"></i>隐蔽托吸区</span>
+            <span class="legend-item"><i class="sw sw-micro-sell"></i>派发砸盘区</span>
+            <button id="microToggleBtn" class="micro-toggle active" title="开启/关闭分时图上的逐笔拆单吸筹/派发背离区间与异动打点">逐笔透视：开</button>
+          </div>
+          <div id="stockT0HistoryBar" class="t0-inline-history"></div>
+        </div>
+        <div id="stockMicroBar" class="micro-strip">
+          <span class="muted">正在分析逐笔成交与拆单背离...</span>
+        </div>
+        <div id="stockTrendChart" class="chart-intraday-dual"></div>
+      </div>
+    </section>
+
+    <!-- Row 2.5: Hithink Fuyao Real-Time Limit-Up Ladder & Anomaly Reasons -->
+    <section class="card" id="fuyaoPulseSection">
+      <div class="card-header">
+        <div class="header-left-group">
+          <span class="card-title">同花顺实时连板天梯 &amp; 盘中异动解读</span>
+          <span id="fuyaoPulseBadges" class="pulse-badges">
+            <span class="badge badge-neutral">加载中...</span>
+          </span>
+        </div>
+        <span class="muted">点击股票可直接切换右图分时与逐笔透视</span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <div class="subtable-title up-text">连板高度与封单梯队</div>
+          <div id="fuyaoLadderBox" class="pulse-ladder-box">
+            <div class="muted">正在拉取同花顺连板天梯...</div>
+          </div>
+        </div>
+        <div>
+          <div class="subtable-title">盘中异动原因解读</div>
+          <div id="fuyaoAnomalyList" class="pulse-anomaly-list">
+            <div class="muted">正在拉取盘中异动原因...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 3: Sector Capital Direction -->
+    <section class="card">
+      <div class="card-header">
+        <div class="header-left-group">
+          <span class="card-title">板块资金方向追踪</span>
+          <div class="segmented segmented-sm" id="sectorKindTabs">
+            <button data-kind="industry" class="active">行业板块</button>
+            <button data-kind="concept">概念板块</button>
+          </div>
+        </div>
+        <span class="muted">按当日主力净流入 / 净流出实时排序</span>
+      </div>
+      <div class="grid-2">
+        <div>
+          <div class="subtable-title up-text">主力净流入 TOP 10（进攻方向）</div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>板块</th>
+                  <th class="num">涨跌幅</th>
+                  <th class="num">主力净流入</th>
+                  <th class="num">净占比</th>
+                  <th>领涨股</th>
+                </tr>
+              </thead>
+              <tbody id="sectorInflowBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <div class="subtable-title down-text">主力净流出 TOP 10（撤离方向）</div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>板块</th>
+                  <th class="num">涨跌幅</th>
+                  <th class="num">主力净流出</th>
+                  <th class="num">净占比</th>
+                  <th>领涨股</th>
+                </tr>
+              </thead>
+              <tbody id="sectorOutflowBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Row 4: Watchlist + Dual-Channel Telemetry -->
+    <section class="grid-2-1">
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">自选股实时资金监控</span>
+          <form id="watchlistForm" class="inline-form search-box">
+            <input id="stockCodeInput" type="text" maxlength="16" autocomplete="off" placeholder="搜名称/拼音/代码，如 茅台" />
+            <div id="watchlistSuggest" class="suggest-dropdown hidden"></div>
+            <button type="submit" class="btn btn-primary btn-sm">添加</button>
+          </form>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>名称 / 代码</th>
+                <th class="num">现价</th>
+                <th class="num">涨跌幅</th>
+                <th class="num">换手率</th>
+                <th class="num">成交额</th>
+                <th class="num">主力净流入</th>
+                <th class="num">净占比</th>
+                <th class="num">操作</th>
+              </tr>
+            </thead>
+            <tbody id="watchlistBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">主备双通道状态与日志</span>
+          <span id="channelModeTag" class="badge badge-neutral">智能混动</span>
+        </div>
+        <div id="channelCards" class="channel-cards"></div>
+        <div class="event-log-title">切换与探测日志</div>
+        <ul id="eventLogList" class="event-log-list"></ul>
+      </div>
+    </section>
+  </div>
+
+  <script src="/static/js/app.js?v=20261214b"></script>
+</body>
+</html>
