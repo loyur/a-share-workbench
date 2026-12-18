@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -11,17 +12,18 @@ from typing import Any, Dict, List, Tuple
 import httpx
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+if (ROOT.parent / "llm_client.py").exists() and str(ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(ROOT.parent))
+
+import llm_client  # noqa: E402
+
 CONFIG_CANDIDATES = (ROOT.parent / "config.json", ROOT / "config.json")
-VALID_PROVIDERS = ("auto", "gemini", "openai", "ollama", "rule")
+VALID_PROVIDERS = llm_client.VALID_PROVIDERS
 
 
 def _extract_json_block(text: str) -> Any:
     """Extract first valid JSON object/array from LLM response text."""
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
-    m = re.search(r"(\{.*\}|\[.*\])", text, flags=re.S)
-    if not m:
-        raise ValueError("No JSON found in LLM output")
-    return json.loads(m.group(1))
+    return llm_client.extract_json_payload(text)
 
 
 class LocalAIEngine:
@@ -56,18 +58,6 @@ class LocalAIEngine:
 
     def _load_workbench_ai_config(self) -> Dict[str, Any]:
         """热加载工作台根目录 config.json 的 ai_review 配置段，并与环境变量合并"""
-        cfg: Dict[str, Any] = {
-            "provider": "auto",
-            "gemini_api_key": "",
-            "gemini_model": "gemini-2.5-flash",
-            "gemini_base_url": "https://generativelanguage.googleapis.com",
-            "openai_api_key": "",
-            "openai_base_url": "https://api.openai.com/v1",
-            "openai_model": "gpt-4o-mini",
-            "ollama_base_url": "http://127.0.0.1:11434",
-            "ollama_model": "",
-            "timeout_sec": 30,
-        }
         chosen_path: Path | None = None
         for cand in CONFIG_CANDIDATES:
             if cand.exists():
@@ -78,29 +68,19 @@ class LocalAIEngine:
             try:
                 mtime = chosen_path.stat().st_mtime
                 if mtime != self._cfg_mtime or not self._cfg_cache:
-                    raw_root = json.loads(chosen_path.read_text(encoding="utf-8"))
-                    self._cfg_cache = raw_root.get("ai_review") if isinstance(raw_root, dict) else {}
+                    self._cfg_cache = llm_client.read_ai_section(chosen_path)
                     self._cfg_mtime = mtime
             except Exception:
                 pass
+        else:
+            self._cfg_cache = {}
+            self._cfg_mtime = -1.0
 
-        raw_ai = self._cfg_cache if isinstance(self._cfg_cache, dict) else {}
-        for k, v in raw_ai.items():
-            if v is not None and v != "":
-                cfg[k] = v
-
-        if not cfg.get("gemini_api_key"):
-            cfg["gemini_api_key"] = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not cfg.get("openai_api_key"):
-            cfg["openai_api_key"] = os.environ.get("OPENAI_API_KEY", "").strip()
-        if not raw_ai.get("openai_base_url") and os.environ.get("OPENAI_BASE_URL"):
-            cfg["openai_base_url"] = os.environ["OPENAI_BASE_URL"].strip()
-        if not raw_ai.get("ollama_base_url") and os.environ.get("OLLAMA_BASE_URL"):
-            cfg["ollama_base_url"] = os.environ["OLLAMA_BASE_URL"].strip()
-
-        prov = str(cfg.get("provider") or "auto").strip().lower()
-        cfg["provider"] = prov if prov in VALID_PROVIDERS else "auto"
-        return cfg
+        return llm_client.load_ai_config(
+            CONFIG_CANDIDATES,
+            default_timeout=30,
+            cached_section=self._cfg_cache if isinstance(self._cfg_cache, dict) else {},
+        )
 
     def _get_cloud_descriptor(self) -> Tuple[str, str]:
         if not self.enabled:
@@ -240,29 +220,13 @@ class LocalAIEngine:
         user_prompt: str,
         max_tokens: int = 500,
     ) -> Tuple[str, str]:
-        api_key = str(cfg.get("gemini_api_key") or "").strip()
-        if not api_key:
-            raise RuntimeError("未配置 Gemini API Key")
-        model = str(cfg.get("gemini_model") or "gemini-2.5-flash").strip()
-        base = str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com").rstrip("/")
-        url = f"{base}/v1beta/models/{model}:generateContent"
-        payload = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": max_tokens,
-                "responseMimeType": "application/json",
-            },
-        }
-        timeout = min(25.0, float(cfg.get("timeout_sec") or 25))
-        resp = await self._client.post(url, params={"key": api_key}, json=payload, timeout=timeout)
+        url, headers, payload, model = llm_client.build_gemini_request(
+            cfg, system_prompt, user_prompt, temperature=0.2, max_output_tokens=max_tokens
+        )
+        timeout = llm_client.resolve_timeout(cfg, default_sec=25.0)
+        resp = await self._client.post(url, headers=headers, json=payload, timeout=timeout)
         resp.raise_for_status()
-        data = resp.json()
-        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-        text = "".join(str(p.get("text") or "") for p in parts).strip()
-        if not text:
-            raise RuntimeError("Gemini 返回为空")
+        text = llm_client.parse_gemini_response(resp.json())
         return text, f"云端LLM ({model})"
 
     async def _call_openai_compat(
@@ -272,32 +236,16 @@ class LocalAIEngine:
         user_prompt: str,
         max_tokens: int = 500,
     ) -> Tuple[str, str]:
-        api_key = str(cfg.get("openai_api_key") or "").strip()
-        if not api_key:
-            raise RuntimeError("未配置 OpenAI 兼容 API Key")
-        model = str(cfg.get("openai_model") or "gpt-4o-mini").strip()
-        base = str(cfg.get("openai_base_url") or "https://api.openai.com/v1").rstrip("/")
-        url = f"{base}/chat/completions"
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        body: Dict[str, Any] = {
-            "model": model,
-            "temperature": 0.2,
-            "max_tokens": max_tokens,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "response_format": {"type": "json_object"},
-        }
-        timeout = min(25.0, float(cfg.get("timeout_sec") or 25))
+        url, headers, body, model = llm_client.build_openai_request(
+            cfg, system_prompt, user_prompt, temperature=0.2, max_tokens=max_tokens
+        )
+        timeout = llm_client.resolve_timeout(cfg, default_sec=25.0)
         resp = await self._client.post(url, headers=headers, json=body, timeout=timeout)
         if resp.status_code == 400 and "response_format" in resp.text:
             body.pop("response_format", None)
             resp = await self._client.post(url, headers=headers, json=body, timeout=timeout)
         resp.raise_for_status()
-        text = str(resp.json()["choices"][0]["message"]["content"] or "").strip()
-        if not text:
-            raise RuntimeError("OpenAI 兼容接口返回为空")
+        text = llm_client.parse_openai_response(resp.json())
         return text, f"云端LLM ({model})"
 
     async def _call_llm(self, system_prompt: str, user_prompt: str, max_tokens: int = 500) -> Tuple[str, str]:

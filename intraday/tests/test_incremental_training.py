@@ -4,7 +4,13 @@ import unittest
 from collections import Counter
 
 from scripts.train_laya import build_incremental_judgment_dataset, parse_args as parse_laya_args
-from scripts.train_laya_t0 import build_incremental_dataset, parse_args as parse_t0_args
+from scripts.train_laya_t0 import (
+    build_incremental_dataset,
+    parse_args as parse_t0_args,
+    resolve_target_stocks,
+    should_promote_t0,
+    split_with_embargo,
+)
 
 
 class IncrementalTrainingTests(unittest.TestCase):
@@ -109,6 +115,68 @@ class IncrementalTrainingTests(unittest.TestCase):
         self.assertTrue(a2.full)
         self.assertEqual(a2.replay_per_class, 30)
         self.assertEqual(a2.min_new_samples, 15)
+
+    def test_t0_resolve_target_stocks_from_watchlist_and_cli(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wl = Path(tmp) / "watchlist.md"
+            wl.write_text(
+                "# comment\n贵州茅台 600519 成本1500 2成仓\n300840 酷特智能\n830799 北交所\n",
+                encoding="utf-8",
+            )
+            targets = resolve_target_stocks(watchlist_path=wl)
+            self.assertEqual([c for c, _, _ in targets], ["600519", "300840"])
+            self.assertEqual([m for _, m, _ in targets], ["sh", "sz"])
+
+            cli_targets = resolve_target_stocks("000001:平安银行,600519", watchlist_path=wl)
+            self.assertEqual(cli_targets, [("000001", "sz", "平安银行"), ("600519", "sh", "贵州茅台")])
+
+            empty_wl = Path(tmp) / "missing.md"
+            self.assertEqual(resolve_target_stocks(watchlist_path=empty_wl), [("300840", "sz", "酷特智能")])
+
+    def test_t0_split_with_embargo_removes_overlapping_horizon_bars(self) -> None:
+        samples = self._make_t0_samples("2026-12-15", "300840", 30, ["Bullish", "Neutral", "Bearish"])
+        train_rows, val_rows = split_with_embargo(samples, train_ratio=0.8, embargo_bars=4, bar_minutes=5)
+        self.assertTrue(train_rows)
+        self.assertTrue(val_rows)
+        from datetime import datetime
+
+        last_tr = datetime.strptime(train_rows[-1]["full_time"], "%Y-%m-%d %H:%M:%S")
+        first_val = datetime.strptime(val_rows[0]["full_time"], "%Y-%m-%d %H:%M:%S")
+        self.assertGreater((first_val - last_tr).total_seconds(), 4 * 5 * 60)
+
+    def test_t0_should_promote_blocks_single_symbol_regression(self) -> None:
+        old_m = {
+            "macro_f1": 0.60,
+            "unique_preds": 3,
+            "per_code": {
+                "IM0": {"count": 20, "macro_f1": 0.60},
+                "300840": {"count": 20, "macro_f1": 0.60},
+            },
+        }
+        new_m_bad = {
+            "macro_f1": 0.63,
+            "unique_preds": 3,
+            "per_code": {
+                "IM0": {"count": 20, "macro_f1": 0.80},
+                "300840": {"count": 20, "macro_f1": 0.45},
+            },
+        }
+        ok, _ = should_promote_t0(old_m, new_m_bad)
+        self.assertFalse(ok)
+
+        new_m_good = {
+            "macro_f1": 0.66,
+            "unique_preds": 3,
+            "per_code": {
+                "IM0": {"count": 20, "macro_f1": 0.70},
+                "300840": {"count": 20, "macro_f1": 0.62},
+            },
+        }
+        ok2, _ = should_promote_t0(old_m, new_m_good)
+        self.assertTrue(ok2)
 
 
 if __name__ == "__main__":

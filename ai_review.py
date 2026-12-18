@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from common import BASE_DIR, DATA_DIR, FileRunLock, has_full_market_analysis
+from common import BASE_DIR, DATA_DIR, FileRunLock, atomic_write_json, has_full_market_analysis
 import render_report
 import watchlist_ai
 
@@ -531,19 +531,19 @@ def generate_full_review(
     flash_news = _fetch_today_flash_news(date_iso)
     sys_prompt, usr_prompt = _build_full_review_prompts(date_iso, data_obj, prev_ana, flash_news)
 
+    full_timeout = cfg.get("full_review_timeout_sec") or cfg.get("timeout_sec") or 45
     parsed, used_engine, fallback_reason = watchlist_ai.call_configured_llm(
         sys_prompt,
         usr_prompt,
         provider_override=provider_override,
-        timeout_override=max(int(cfg.get("timeout_sec") or 45), 90),
+        timeout_override=int(full_timeout),
     )
 
     final_analysis = _normalize_full_analysis(parsed, data_obj, used_engine, now_str, fallback)
 
     ana_path = DATA_DIR / f"{date_iso}_analysis.json"
     with FileRunLock(f"ai_review:{date_iso}"):
-        ana_path.parent.mkdir(parents=True, exist_ok=True)
-        ana_path.write_text(json.dumps(final_analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(ana_path, final_analysis)
 
     if rerender:
         render_report.render_date(date_iso, rebuild_archive=True)

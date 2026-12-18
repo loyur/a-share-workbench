@@ -68,7 +68,7 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual([p.name for p in mgr._get_order("primary")], ["fuyao", "tencent_sina"])
 
         # Simulate Fuyao cooldown or disabled -> prefer='primary' falls back to tencent_sina
-        mgr.metrics["fuyao"].cooldown_until = time.time() + 120
+        mgr.metrics["fuyao"].cooldown_until = time.monotonic() + 120
         self.assertEqual([p.name for p in mgr._get_order("primary")], ["tencent_sina"])
 
     def test_fuyao_provider_code_norm_and_offline_graceful(self) -> None:
@@ -217,6 +217,378 @@ class SmokeTests(unittest.TestCase):
         self.assertFalse(res["summary"]["has_l2"])
         self.assertTrue(any(z["type"] == "hidden_buy" for z in res["zones"]))
         self.assertTrue(any(m["type"] == "sweep_buy" for m in res["markers"]))
+
+    def test_single_flight_and_monotonic_cooldown(self) -> None:
+        import asyncio
+
+        mgr = DualChannelManager(cooldown_seconds=60, fail_threshold=2)
+        calls = 0
+
+        async def _slow_fetch(_provider):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            return {"ok": True}
+
+        async def _run():
+            return await asyncio.gather(
+                *[
+                    mgr.execute("并发测试", _slow_fetch, cache_key="sf_key", ttl=10.0, prefer="backup")
+                    for _ in range(5)
+                ]
+            )
+
+        results = asyncio.run(_run())
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(results), 5)
+
+    def test_intraday_t0_atr_includes_prev_close_and_gap_down(self) -> None:
+        from app.analytics.intraday_t0 import analyze_5m_t0_signal
+
+        bars = []
+        for i in range(25):
+            bars.append(
+                {
+                    "time": f"10:{i:02d}",
+                    "open": 20.0,
+                    "high": 20.1,
+                    "low": 19.9,
+                    "close": 20.0,
+                    "volume": 1000.0,
+                }
+            )
+        # Sharp gap down on the last bar: pre_close=20.0, bar range=[18.9, 19.0] -> TR=1.1
+        bars[-1] = {"time": "10:25", "open": 19.0, "high": 19.0, "low": 18.9, "close": 18.95, "volume": 3000.0}
+        sig = analyze_5m_t0_signal("300840", "酷特智能", bars)
+        # Without gap-down term atr5=0.20 (0.65*atr5=0.13); with gap-down TR=1.1, atr5=0.29 (0.65*atr5=0.19)
+        self.assertGreaterEqual(sig["levels"]["low_buy_ref"] - sig["levels"]["stop_loss_ref"], 0.18)
+
+    def test_trade_cal_holiday_detection_and_fallback(self) -> None:
+        import json
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from app.analytics.sentiment import get_trading_session_status, is_trading_day
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cal_file = Path(tmp) / "trade_cal.json"
+            cal_file.write_text(
+                json.dumps(
+                    {
+                        "rows": [
+                            {"cal_date": "20261001", "is_open": 0},
+                            {"cal_date": "20261009", "is_open": 1},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 2026-10-01 is Thursday (weekday=3) but National Day holiday
+            hol_dt = datetime(2026, 10, 1, 10, 15, 0)
+            self.assertEqual(is_trading_day(hol_dt, cal_path=cal_file), (False, "holiday"))
+            sess_hol = get_trading_session_status(hol_dt, cal_path=cal_file)
+            self.assertEqual(sess_hol["code"], "closed")
+            self.assertIn("法定节假日", sess_hol["label"])
+
+            open_dt = datetime(2026, 10, 9, 10, 15, 0)
+            self.assertEqual(is_trading_day(open_dt, cal_path=cal_file), (True, "open"))
+            self.assertEqual(get_trading_session_status(open_dt, cal_path=cal_file)["code"], "trading")
+
+            # Missing calendar falls back to weekday
+            missing_cal = Path(tmp) / "missing.json"
+            self.assertEqual(is_trading_day(hol_dt, cal_path=missing_cal), (True, "open"))
+
+    def test_bull_bear_analysis_fuyao_estimated_breadth_with_exact_limits(self) -> None:
+        indices = [{"code": "000001", "pct": 0.0}, {"code": "399001", "pct": 0.0}, {"code": "399006", "pct": 0.0}, {"code": "000852", "pct": 0.0}]
+        breadth = {"up_ratio": 70.0, "limit_up": 80, "limit_down": 20, "estimated": True, "limit_exact": True}
+        res = compute_bull_bear_analysis(indices, breadth, {"main": 0.0}, {"inflow": []})
+        dims = {d["name"]: d["score"] for d in res["dimensions"]}
+        # Breadth uses smoothed 0.95 factor: 50 + (70 - 50) * 0.95 = 69.0
+        self.assertEqual(dims["市场广度"], 69.0)
+        # Exact limit-up/down ratio still used for consensus: 80 / 100 * 100 = 80.0
+        self.assertEqual(dims["题材情绪"], 80.0)
+
+    def test_training_store_prompts_and_backfill_same_half_session(self) -> None:
+        import json
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from app.analytics.training_store import TrainingStore, format_news_prompt, format_trend_prompt
+
+        self.assertEqual(format_news_prompt("央行降准", ["银行", "券商"]), "[A股突发快讯] 板块:银行,券商 | 央行降准")
+        self.assertEqual(format_trend_prompt("状态A"), "[A股盘面状态] 状态A")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = Path(tmp) / "test.db"
+            out_jsonl = Path(tmp) / "train.jsonl"
+            store = TrainingStore(db_path=db_path)
+
+            # Insert morning sample at 11:25, evaluate at 13:05 (crosses noon break -> expired)
+            am_ts = datetime(2026, 12, 17, 11, 25, 0).timestamp()
+            pm_ts = datetime(2026, 12, 17, 13, 5, 0).timestamp()
+            with store._connect() as conn:
+                conn.execute(
+                    "INSERT INTO trend_samples (created_ts, created_at, state_text, pred_label, confidence, engine, sh_price_t0) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (am_ts, "2026-12-17 11:25:00", "午盘前状态", "bull", 70, "laya", 3400.0),
+                )
+                # Valid afternoon sample at 13:05, evaluate at 13:22 (same pm session, 17min <= 20min)
+                conn.execute(
+                    "INSERT INTO news_samples (news_id, created_ts, created_at, title, raw_text, sectors, pred_label, engine, sh_price_t0) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("n_valid", pm_ts, "2026-12-17 13:05:00", "T1", "利好正文", "半导体", "bull", "laya", 3400.0),
+                )
+
+            res1 = store.backfill_outcomes(3410.0, horizon_seconds=900, max_delay_seconds=300, now_ts=pm_ts)
+            self.assertEqual(res1["trend_expired"], 1)
+            self.assertEqual(res1["trend_updated"], 0)
+
+            pm_later = datetime(2026, 12, 17, 13, 22, 0).timestamp()
+            res2 = store.backfill_outcomes(3410.0, horizon_seconds=900, max_delay_seconds=300, now_ts=pm_later)
+            self.assertEqual(res2["news_updated"], 1)
+
+            stats = store.get_stats()
+            self.assertEqual(stats["trend"]["labeled"], 0)
+            self.assertEqual(stats["news"]["labeled"], 1)
+
+            exp = store.export_laya_jsonl(output_path=out_jsonl)
+            self.assertEqual(exp["count"], 1)
+            rec = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
+            self.assertEqual(rec["text"], format_news_prompt("利好正文", "半导体"))
+
+    def test_main_app_cors_and_lifespan_mounts_trainer(self) -> None:
+        from starlette.middleware.cors import CORSMiddleware
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        cors_mw = [m for m in app.user_middleware if m.cls is CORSMiddleware]
+        self.assertTrue(cors_mw)
+        self.assertNotIn("allow_origins", cors_mw[0].kwargs)
+        self.assertIn("allow_origin_regex", cors_mw[0].kwargs)
+
+        with mock.patch("app.main.ai_engine.probe", return_value=None), \
+             mock.patch("app.main.laya_client.probe", return_value=None), \
+             mock.patch("app.main.auto_trainer.scheduler_loop") as mock_sched:
+            import asyncio
+
+            async def _noop():
+                await asyncio.sleep(3600)
+
+            mock_sched.side_effect = _noop
+            with TestClient(app):
+                mock_sched.assert_called_once()
+
+    def test_fuyao_limit_stats_shared_and_nonempty_timeout_error(self) -> None:
+        import asyncio
+        import httpx
+        from app.providers.fuyao import FuyaoProvider
+
+        prov = FuyaoProvider(timeout=1.5, api_key="test-key")
+        call_counts: dict[str, int] = {}
+
+        async def _fake_get(path: str, params=None, retries: int = 2):
+            call_counts[path] = call_counts.get(path, 0) + 1
+            if path == "/api/a-share-index/prices/snapshot":
+                return {"item": [{"thscode": "000001.SH", "last_price": 3400.0, "price_change": 10.0, "price_change_ratio_pct": 0.3, "prev_price": 3390.0, "volume": 1e8, "turnover": 4e11}]}
+            if path == "/api/a-share/special-data/limit-up-statistics":
+                return {"trade_date": "2026-12-18", "limit_up_stock_count": 55, "open_stock_count": 12, "seal_rate": 0.82, "exact_boards": [{"board_num": 4}]}
+            if path == "/api/a-share/special-data/limit-down-pool":
+                return {"pagination": {"total": 3}, "item": []}
+            if path == "/api/a-share/special-data/limit-up-pool":
+                return {"item": []}
+            if path == "/api/a-share/special-data/anomaly-analysis-list":
+                return {"item": []}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        prov._get = _fake_get  # type: ignore[method-assign]
+        try:
+            async def _run():
+                idx_res = await prov.fetch_indices_and_breadth()
+                pulse_res = await prov.fetch_market_pulse(force=False)
+                return idx_res, pulse_res
+
+            idx_res, pulse_res = asyncio.run(_run())
+            self.assertEqual(idx_res["breadth"]["limit_up"], 55)
+            self.assertEqual(pulse_res["stats"]["limit_down"], 3)
+            self.assertEqual(call_counts.get("/api/a-share/special-data/limit-up-statistics"), 1)
+            self.assertEqual(call_counts.get("/api/a-share/special-data/limit-down-pool"), 1)
+
+            mgr = DualChannelManager(cooldown_seconds=60, fail_threshold=2)
+            mgr.primary.enabled = True
+
+            async def _raise_timeout(_p):
+                raise httpx.ReadTimeout("")
+
+            with self.assertRaises(RuntimeError):
+                asyncio.run(mgr.execute("超时测试", _raise_timeout, prefer="primary", allow_fallback=False))
+            self.assertIn("ReadTimeout", mgr.metrics["fuyao"].last_error or "")
+        finally:
+            asyncio.run(prov.close())
+
+    def test_fuyao_504_fails_fast_without_retry(self) -> None:
+        import asyncio
+        import httpx
+        from app.providers.fuyao import FuyaoProvider
+
+        prov = FuyaoProvider(timeout=1.5, api_key="test-key")
+        calls = 0
+
+        async def _fake_client_get(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            return httpx.Response(504, text="504 Gateway Time-out")
+
+        prov._client.get = _fake_client_get  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                asyncio.run(prov._get("/api/a-share-index/prices/snapshot"))
+            self.assertEqual(calls, 1)
+            self.assertIn("504", str(ctx.exception))
+        finally:
+            asyncio.run(prov.close())
+
+    def test_cooldown_and_backup_mode_skip_pulse_and_news(self) -> None:
+        import asyncio
+        import time
+        from unittest import mock
+        from app.main import get_fuyao_pulse, manager
+        from app.providers.news import BreakingNewsProvider
+
+        old_mode = manager.mode
+        old_enabled = manager.primary.enabled
+        old_cooldown = manager.metrics[manager.primary.name].cooldown_until
+        old_pulse_cache = manager.primary._pulse_cache
+        try:
+            manager.primary.enabled = True
+            manager.mode = "auto"
+            manager.metrics[manager.primary.name].cooldown_until = time.monotonic() + 120.0
+            self.assertFalse(manager.is_primary_available())
+
+            cached_payload = {
+                "source": "fuyao",
+                "stats": {"limit_up": 42, "limit_down": 2, "broken_limit": 8, "seal_rate_pct": 84.0, "max_board": 5},
+                "ladder": [],
+                "anomalies": [],
+            }
+            manager.primary._pulse_cache = (time.monotonic() + 30.0, cached_payload)
+
+            with mock.patch.object(manager.primary, "fetch_market_pulse", side_effect=AssertionError("should not call fuyao")):
+                res_cool = asyncio.run(get_fuyao_pulse(force=True))
+            self.assertTrue(res_cool["stale"])
+            self.assertIn("冷却", res_cool["paused_reason"])
+            self.assertEqual(res_cool["stats"]["limit_up"], 42)
+
+            manager.metrics[manager.primary.name].cooldown_until = 0.0
+            manager.mode = "backup"
+            self.assertFalse(manager.is_primary_available())
+            with mock.patch.object(manager.primary, "fetch_market_pulse", side_effect=AssertionError("should not call fuyao")):
+                res_bak = asyncio.run(get_fuyao_pulse(force=False))
+            self.assertTrue(res_bak["stale"])
+            self.assertIn("仅腾讯+新浪", res_bak["paused_reason"])
+
+            news_prov = BreakingNewsProvider(fuyao_provider=manager.primary, channel_manager=manager)
+            news_prov._cache = (time.monotonic() + 30.0, [{"id": "n1", "ai": {"important": True}}])
+            try:
+                with mock.patch.object(manager.primary, "fetch_flash_news", side_effect=AssertionError("should not call fuyao")):
+                    news_items = asyncio.run(news_prov.fetch_latest(limit=5, important_only=True))
+                self.assertEqual(len(news_items), 1)
+                self.assertEqual(news_items[0]["id"], "n1")
+            finally:
+                asyncio.run(news_prov.close())
+        finally:
+            manager.mode = old_mode
+            manager.primary.enabled = old_enabled
+            manager.metrics[manager.primary.name].cooldown_until = old_cooldown
+            manager.primary._pulse_cache = old_pulse_cache
+
+    def test_watchlist_fuyao_no_backup_fallback_error(self) -> None:
+        import asyncio
+        from unittest import mock
+        from app.main import get_watchlist, manager
+
+        old_mode = manager.mode
+        old_enabled = manager.primary.enabled
+        old_p_metric = dict(manager.metrics[manager.primary.name].__dict__)
+        old_b_metric = dict(manager.metrics[manager.backup.name].__dict__)
+        try:
+            manager.mode = "auto"
+            manager.primary.enabled = True
+            manager.metrics[manager.primary.name].cooldown_until = 0.0
+            before_backup_err = manager.metrics[manager.backup.name].error_count
+
+            with (
+                mock.patch.object(manager.primary, "fetch_watchlist_quotes", side_effect=RuntimeError("Fuyao HTTP 504")),
+                mock.patch.object(manager.backup, "fetch_watchlist", return_value=[{"code": "600519", "name": "贵州茅台", "price": 1500.0, "pct": 0.5}]),
+            ):
+                res = asyncio.run(get_watchlist(codes="600519", force=True))
+            self.assertEqual(len(res["items"]), 1)
+            self.assertEqual(res["channel"], "tencent_sina")
+            self.assertEqual(manager.metrics[manager.backup.name].error_count, before_backup_err)
+        finally:
+            manager.mode = old_mode
+            manager.primary.enabled = old_enabled
+            for k, v in old_p_metric.items():
+                setattr(manager.metrics[manager.primary.name], k, v)
+            for k, v in old_b_metric.items():
+                setattr(manager.metrics[manager.backup.name], k, v)
+
+    def test_force_refresh_overwrites_cache(self) -> None:
+        import asyncio
+
+        mgr = DualChannelManager(cooldown_seconds=60, fail_threshold=2)
+        seq = 0
+
+        async def _fetch(_provider):
+            nonlocal seq
+            seq += 1
+            return {"seq": seq}
+
+        async def _run():
+            v1, _ = await mgr.execute("测试", _fetch, cache_key="k1", ttl=10.0, prefer="backup", force=False)
+            v2, _ = await mgr.execute("测试", _fetch, cache_key="k1", ttl=10.0, prefer="backup", force=True)
+            v3, _ = await mgr.execute("测试", _fetch, cache_key="k1", ttl=10.0, prefer="backup", force=False)
+            return v1, v2, v3
+
+        v1, v2, v3 = asyncio.run(_run())
+        self.assertEqual(v1["seq"], 1)
+        self.assertEqual(v2["seq"], 2)
+        self.assertEqual(v3["seq"], 2)
+
+    def test_backup_market_flow_does_not_fabricate_breakdown(self) -> None:
+        import asyncio
+        from unittest import mock
+        from app.providers.backup import TencentSinaBackupProvider
+
+        prov = TencentSinaBackupProvider()
+        try:
+            with mock.patch.object(prov, "_fetch_sina_sectors", return_value=[{"netamount": "100000000"}]):
+                res = asyncio.run(prov.fetch_market_flow())
+            s = res["summary"]
+            self.assertEqual(s["main"], 100000000.0)
+            self.assertFalse(s["breakdown_available"])
+            self.assertIsNone(s["super"])
+            self.assertIsNone(s["large"])
+            self.assertIsNone(s["medium"])
+            self.assertIsNone(s["small"])
+        finally:
+            asyncio.run(prov.close())
+
+    def test_intraday_local_token_and_host_guard(self) -> None:
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        with mock.patch("app.main.ai_engine.probe", return_value=None), \
+             mock.patch("app.main.laya_client.probe", return_value=None), \
+             mock.patch("app.main.auto_trainer.scheduler_loop"):
+            with TestClient(app) as client:
+                self.assertEqual(client.get("/api/channels/status").status_code, 200)
+                self.assertEqual(client.get("/api/learning/stats").status_code, 403)
+                self.assertEqual(
+                    client.get("/api/learning/stats", headers={"X-Local-Token": app.state.api_token, "Host": "evil.com"}).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.get("/api/learning/stats", headers={"X-Local-Token": app.state.api_token}).status_code,
+                    200,
+                )
 
 
 if __name__ == "__main__":

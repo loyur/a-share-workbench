@@ -13,6 +13,8 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
+import os
+import random
 import re
 import statistics
 import sys
@@ -36,10 +38,11 @@ from common import (
     PICKS_HISTORY_PATH,
     WATCHLIST_PATH,
     FileRunLock,
+    atomic_write_json,
     parse_watchlist_entries,
 )
 
-API_URL = "http://api.tushare.pro"
+API_URL = "https://api.tushare.pro"
 
 CORE_INDICES = [
     ("000001.SH", "上证指数"),
@@ -118,6 +121,80 @@ _HTTP_CLIENT: Any = None
 _QUALITY_LOCK = threading.Lock()
 
 
+class _TokenBucketRateLimiter:
+    """线程安全的轻量令牌桶限流器，避免多线程并发触发 Tushare 频控。"""
+
+    def __init__(self, rate: float = 3.0, capacity: float = 4.0) -> None:
+        self.rate = max(0.2, float(rate))
+        self.capacity = max(1.0, float(capacity))
+        self._tokens = self.capacity
+        self._last_ts = time.monotonic()
+        self._cooldown_until = 0.0
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        while True:
+            wait_s = 0.0
+            with self._lock:
+                now = time.monotonic()
+                if now < self._cooldown_until:
+                    wait_s = self._cooldown_until - now
+                else:
+                    elapsed = max(0.0, now - self._last_ts)
+                    self._tokens = min(self.capacity, self._tokens + elapsed * self.rate)
+                    self._last_ts = now
+                    if self._tokens >= 1.0:
+                        self._tokens -= 1.0
+                        return
+                    wait_s = (1.0 - self._tokens) / self.rate
+            time.sleep(max(0.01, wait_s))
+
+    def penalize(self, cooldown_seconds: float) -> None:
+        if cooldown_seconds <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            self._tokens = 0.0
+            self._last_ts = now
+            self._cooldown_until = max(self._cooldown_until, now + float(cooldown_seconds))
+
+
+def _build_ts_rate_limiter() -> _TokenBucketRateLimiter:
+    try:
+        qps = float(os.environ.get("TUSHARE_MAX_QPS", "3.0"))
+    except ValueError:
+        qps = 3.0
+    try:
+        burst = float(os.environ.get("TUSHARE_BURST", "4.0"))
+    except ValueError:
+        burst = 4.0
+    return _TokenBucketRateLimiter(rate=qps, capacity=burst)
+
+
+_TS_RATE_LIMITER = _build_ts_rate_limiter()
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        kw in msg
+        for kw in (
+            "code=40203",
+            "每分钟最多访问",
+            "每小时最多访问",
+            "频率",
+            "rate limit",
+            "429",
+            "too many",
+        )
+    )
+
+
+def _is_non_retryable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(kw in msg for kw in ("没有接口访问权限", "token无效", "token不对"))
+
+
 def _get_http_client() -> Any:
     global _HTTP_CLIENT
     if httpx is None:
@@ -132,7 +209,7 @@ def _get_http_client() -> Any:
     return _HTTP_CLIENT
 
 
-def ts_call(token: str, api_name: str, params: dict | None = None, fields: str = "", retries: int = 3) -> list[dict[str, Any]]:
+def ts_call(token: str, api_name: str, params: dict | None = None, fields: str = "", retries: int = 4) -> list[dict[str, Any]]:
     body_obj = {
         "api_name": api_name,
         "token": token,
@@ -144,6 +221,7 @@ def ts_call(token: str, api_name: str, params: dict | None = None, fields: str =
 
     last_err = None
     for attempt in range(retries):
+        _TS_RATE_LIMITER.acquire()
         try:
             if client is not None:
                 resp = client.post(API_URL, json=body_obj)
@@ -165,8 +243,15 @@ def ts_call(token: str, api_name: str, params: dict | None = None, fields: str =
             return [dict(zip(cols, row)) for row in items]
         except Exception as e:
             last_err = e
+            if _is_non_retryable_error(e):
+                raise RuntimeError(f"调用 Tushare API {api_name} 失败: {last_err}") from e
             if attempt < retries - 1:
-                time.sleep(1.0 * (attempt + 1))
+                if _is_rate_limit_error(e):
+                    delay = min(30.0, 2.0 * (2**attempt)) + random.uniform(0.2, 1.2)
+                    _TS_RATE_LIMITER.penalize(min(10.0, delay * 0.5))
+                else:
+                    delay = min(15.0, 1.0 * (2**attempt)) + random.uniform(0.1, 0.6)
+                time.sleep(delay)
     raise RuntimeError(f"调用 Tushare API {api_name} 失败: {last_err}")
 
 
@@ -263,8 +348,7 @@ def _read_json(path: Path) -> Any:
 
 
 def _write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(path, obj, trailing_newline=False)
 
 
 def get_trade_calendar(token: str, start_date: str, end_date: str, force: bool = False) -> list[dict[str, Any]]:
@@ -571,7 +655,7 @@ def main():
                 "message": "今日为非交易日/A股休市",
             }
             out_path = DATA_DIR / f"{today_iso}.json"
-            out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(out_path, out, trailing_newline=False)
             print(json.dumps(out, ensure_ascii=False))
             return
 

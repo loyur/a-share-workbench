@@ -129,7 +129,7 @@ class FuturesAndKLineProvider:
             "pre_close": round(pre_settle, 2),
             "points": points,
         }
-        self._set_cached("im_trend", result, ttl=6.0)
+        self._set_cached("im_trend", result, ttl=15.0)
         return result
 
     async def fetch_im_5m_klines(self, limit: int = 80, force: bool = False) -> List[Dict[str, Any]]:
@@ -160,7 +160,7 @@ class FuturesAndKLineProvider:
                     "volume": _safe_float(r.get("v")),
                 }
             )
-        self._set_cached("im_5m", bars, ttl=20.0)
+        self._set_cached("im_5m", bars, ttl=30.0)
         return bars[-limit:]
 
     async def fetch_stock_5m_klines(self, code: str, limit: int = 60, force: bool = False) -> Tuple[str, List[Dict[str, Any]]]:

@@ -11,6 +11,30 @@ from typing import Any, Dict, List
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 DB_PATH = DATA_DIR / "laya_experience.db"
 DATASET_DIR = DATA_DIR / "datasets"
+VALID_ACTUAL_LABELS = ("bull", "neutral", "bear")
+
+
+def format_news_prompt(raw_text: str, sectors: str | List[str] | None = None) -> str:
+    if isinstance(sectors, (list, tuple)):
+        sec_str = ",".join(str(s).strip() for s in sectors if str(s).strip())
+    else:
+        sec_str = str(sectors or "").strip()
+    sec_label = sec_str or "大盘"
+    text = str(raw_text or "").strip()[:280]
+    return f"[A股突发快讯] 板块:{sec_label} | {text}"
+
+
+def format_trend_prompt(state_text: str) -> str:
+    return f"[A股盘面状态] {str(state_text or '').strip()}"
+
+
+def _get_trading_half_session(dt: datetime) -> str | None:
+    hhmm = dt.strftime("%H:%M")
+    if "09:30" <= hhmm <= "11:30":
+        return "am"
+    if "13:00" <= hhmm <= "15:00":
+        return "pm"
+    return None
 
 
 def build_market_state_text(snapshot: Dict[str, Any], news_items: List[Dict[str, Any]]) -> str:
@@ -231,15 +255,28 @@ class TrainingStore:
                     inserted += 1
         return inserted
 
-    def backfill_outcomes(self, current_sh_price: float, horizon_seconds: int = 900) -> Dict[str, int]:
-        """Auto-label samples older than 15 minutes using real SH Index return."""
+    def backfill_outcomes(
+        self,
+        current_sh_price: float,
+        horizon_seconds: int = 900,
+        max_delay_seconds: int = 300,
+        now_ts: float | None = None,
+    ) -> Dict[str, int]:
+        """Auto-label samples within the same trading half-session and valid horizon window."""
         if not current_sh_price or current_sh_price <= 0:
-            return {"trend_updated": 0, "news_updated": 0}
+            return {"trend_updated": 0, "news_updated": 0, "trend_expired": 0, "news_expired": 0}
 
-        cutoff_ts = time.time() - horizon_seconds
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cur_ts = time.time() if now_ts is None else float(now_ts)
+        now_dt = datetime.fromtimestamp(cur_ts)
+        now_date = now_dt.strftime("%Y-%m-%d")
+        now_half = _get_trading_half_session(now_dt)
+        cutoff_ts = cur_ts - horizon_seconds
+        max_age = horizon_seconds + max(0, int(max_delay_seconds))
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         trend_updated = 0
         news_updated = 0
+        trend_expired = 0
+        news_expired = 0
 
         def classify_return(pct: float) -> str:
             if pct >= 0.12:
@@ -248,44 +285,95 @@ class TrainingStore:
                 return "bear"
             return "neutral"
 
+        def evaluate_window(created_ts: float) -> str:
+            age = cur_ts - float(created_ts)
+            c_dt = datetime.fromtimestamp(float(created_ts))
+            c_date = c_dt.strftime("%Y-%m-%d")
+            c_half = _get_trading_half_session(c_dt)
+            if (
+                now_half is not None
+                and c_half is not None
+                and c_date == now_date
+                and c_half == now_half
+                and horizon_seconds <= age <= max_age
+            ):
+                return "valid"
+            if (
+                age > max_age
+                or c_date < now_date
+                or c_half is None
+                or (c_date == now_date and now_half is not None and c_half != now_half)
+            ):
+                return "expired"
+            return "defer"
+
         with self._connect() as conn:
             t_rows = conn.execute(
-                "SELECT id, sh_price_t0, pred_label FROM trend_samples WHERE actual_label IS NULL AND created_ts <= ? AND sh_price_t0 > 0",
+                "SELECT id, created_ts, sh_price_t0, pred_label FROM trend_samples WHERE actual_label IS NULL AND created_ts <= ? AND sh_price_t0 > 0",
                 (cutoff_ts,),
             ).fetchall()
             for r in t_rows:
-                pct = round((current_sh_price - r["sh_price_t0"]) / r["sh_price_t0"] * 100.0, 3)
-                actual = classify_return(pct)
-                is_ok = 1 if actual == r["pred_label"] else 0
-                conn.execute(
-                    """
-                    UPDATE trend_samples
-                    SET sh_price_t15 = ?, return_15m_pct = ?, actual_label = ?, is_correct = ?, backfilled_at = ?
-                    WHERE id = ?
-                    """,
-                    (current_sh_price, pct, actual, is_ok, now_str, r["id"]),
-                )
-                trend_updated += 1
+                status = evaluate_window(float(r["created_ts"]))
+                if status == "valid":
+                    pct = round((current_sh_price - r["sh_price_t0"]) / r["sh_price_t0"] * 100.0, 3)
+                    actual = classify_return(pct)
+                    is_ok = 1 if actual == r["pred_label"] else 0
+                    conn.execute(
+                        """
+                        UPDATE trend_samples
+                        SET sh_price_t15 = ?, return_15m_pct = ?, actual_label = ?, is_correct = ?, backfilled_at = ?
+                        WHERE id = ?
+                        """,
+                        (current_sh_price, pct, actual, is_ok, now_str, r["id"]),
+                    )
+                    trend_updated += 1
+                elif status == "expired":
+                    conn.execute(
+                        """
+                        UPDATE trend_samples
+                        SET actual_label = 'expired', backfilled_at = ?
+                        WHERE id = ?
+                        """,
+                        (now_str, r["id"]),
+                    )
+                    trend_expired += 1
 
             n_rows = conn.execute(
-                "SELECT news_id, sh_price_t0, pred_label FROM news_samples WHERE actual_label IS NULL AND created_ts <= ? AND sh_price_t0 > 0",
+                "SELECT news_id, created_ts, sh_price_t0, pred_label FROM news_samples WHERE actual_label IS NULL AND created_ts <= ? AND sh_price_t0 > 0",
                 (cutoff_ts,),
             ).fetchall()
             for r in n_rows:
-                pct = round((current_sh_price - r["sh_price_t0"]) / r["sh_price_t0"] * 100.0, 3)
-                actual = classify_return(pct)
-                is_ok = 1 if actual == r["pred_label"] else 0
-                conn.execute(
-                    """
-                    UPDATE news_samples
-                    SET sh_price_t15 = ?, return_15m_pct = ?, actual_label = ?, is_correct = ?, backfilled_at = ?
-                    WHERE news_id = ?
-                    """,
-                    (current_sh_price, pct, actual, is_ok, now_str, r["news_id"]),
-                )
-                news_updated += 1
+                status = evaluate_window(float(r["created_ts"]))
+                if status == "valid":
+                    pct = round((current_sh_price - r["sh_price_t0"]) / r["sh_price_t0"] * 100.0, 3)
+                    actual = classify_return(pct)
+                    is_ok = 1 if actual == r["pred_label"] else 0
+                    conn.execute(
+                        """
+                        UPDATE news_samples
+                        SET sh_price_t15 = ?, return_15m_pct = ?, actual_label = ?, is_correct = ?, backfilled_at = ?
+                        WHERE news_id = ?
+                        """,
+                        (current_sh_price, pct, actual, is_ok, now_str, r["news_id"]),
+                    )
+                    news_updated += 1
+                elif status == "expired":
+                    conn.execute(
+                        """
+                        UPDATE news_samples
+                        SET actual_label = 'expired', backfilled_at = ?
+                        WHERE news_id = ?
+                        """,
+                        (now_str, r["news_id"]),
+                    )
+                    news_expired += 1
 
-        return {"trend_updated": trend_updated, "news_updated": news_updated}
+        return {
+            "trend_updated": trend_updated,
+            "news_updated": news_updated,
+            "trend_expired": trend_expired,
+            "news_expired": news_expired,
+        }
 
     def submit_feedback(self, kind: str, sample_id: str, human_label: str) -> Dict[str, Any]:
         label = normalize_sentiment_3way(human_label)
@@ -327,13 +415,13 @@ class TrainingStore:
         with self._connect() as conn:
             t_total = conn.execute("SELECT COUNT(*) FROM trend_samples").fetchone()[0]
             t_labeled = conn.execute(
-                "SELECT COUNT(*) FROM trend_samples WHERE human_label IS NOT NULL OR actual_label IS NOT NULL"
+                "SELECT COUNT(*) FROM trend_samples WHERE human_label IS NOT NULL OR actual_label IN ('bull', 'neutral', 'bear')"
             ).fetchone()[0]
             t_correct = conn.execute("SELECT COUNT(*) FROM trend_samples WHERE is_correct = 1").fetchone()[0]
 
             n_total = conn.execute("SELECT COUNT(*) FROM news_samples").fetchone()[0]
             n_labeled = conn.execute(
-                "SELECT COUNT(*) FROM news_samples WHERE human_label IS NOT NULL OR actual_label IS NOT NULL"
+                "SELECT COUNT(*) FROM news_samples WHERE human_label IS NOT NULL OR actual_label IN ('bull', 'neutral', 'bear')"
             ).fetchone()[0]
             n_human = conn.execute("SELECT COUNT(*) FROM news_samples WHERE human_label IS NOT NULL").fetchone()[0]
             n_correct = conn.execute("SELECT COUNT(*) FROM news_samples WHERE is_correct = 1").fetchone()[0]
@@ -366,9 +454,10 @@ class TrainingStore:
         with self._connect() as conn:
             t_rows = conn.execute(
                 """
-                SELECT id, created_ts, state_text, COALESCE(human_label, actual_label) AS target_label
+                SELECT id, created_ts, state_text,
+                       COALESCE(human_label, CASE WHEN actual_label IN ('bull', 'neutral', 'bear') THEN actual_label ELSE NULL END) AS target_label
                 FROM trend_samples
-                WHERE human_label IS NOT NULL OR actual_label IS NOT NULL
+                WHERE human_label IS NOT NULL OR actual_label IN ('bull', 'neutral', 'bear')
                 ORDER BY id ASC
                 """
             ).fetchall()
@@ -378,7 +467,7 @@ class TrainingStore:
                         "sample_key": f"trend:{r['id']}",
                         "created_ts": float(r["created_ts"] or 0.0),
                         "task": "trend",
-                        "text": f"[A股盘面状态] {r['state_text']}",
+                        "text": format_trend_prompt(r["state_text"]),
                         "question": "Classify the short-term A-share stock market sentiment of this Chinese market state or breaking news.",
                         "choices": ["Bullish", "Neutral", "Bearish"],
                         "label": label_map.get(r["target_label"], "Neutral"),
@@ -387,9 +476,10 @@ class TrainingStore:
 
             n_rows = conn.execute(
                 """
-                SELECT news_id, created_ts, title, raw_text, sectors, COALESCE(human_label, actual_label) AS target_label
+                SELECT news_id, created_ts, title, raw_text, sectors,
+                       COALESCE(human_label, CASE WHEN actual_label IN ('bull', 'neutral', 'bear') THEN actual_label ELSE NULL END) AS target_label
                 FROM news_samples
-                WHERE human_label IS NOT NULL OR actual_label IS NOT NULL
+                WHERE human_label IS NOT NULL OR actual_label IN ('bull', 'neutral', 'bear')
                 ORDER BY created_ts ASC
                 """
             ).fetchall()
@@ -399,7 +489,7 @@ class TrainingStore:
                         "sample_key": f"news:{r['news_id']}",
                         "created_ts": float(r["created_ts"] or 0.0),
                         "task": "news",
-                        "text": f"[A股突发快讯] 板块:{r['sectors'] or '大盘'} | {r['raw_text'][:280]}",
+                        "text": format_news_prompt(r["raw_text"], r["sectors"]),
                         "question": "Classify the short-term A-share stock market sentiment of this Chinese market state or breaking news.",
                         "choices": ["Bullish", "Neutral", "Bearish"],
                         "label": label_map.get(r["target_label"], "Neutral"),

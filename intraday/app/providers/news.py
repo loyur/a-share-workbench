@@ -123,9 +123,15 @@ def rule_analyze_news_item(text: str, tags: List[str]) -> Dict[str, Any]:
 class BreakingNewsProvider:
     """Fetches real-time 7x24 A-share breaking financial news (Fuyao primary -> Sina fallback)."""
 
-    def __init__(self, timeout: float = 4.0, fuyao_provider: Any = None) -> None:
+    def __init__(
+        self,
+        timeout: float = 4.0,
+        fuyao_provider: Any = None,
+        channel_manager: Any = None,
+    ) -> None:
         self.timeout = timeout
         self.fuyao_provider = fuyao_provider
+        self.channel_manager = channel_manager
         self._client = httpx.AsyncClient(
             headers=SINA_NEWS_HEADERS,
             timeout=timeout,
@@ -137,11 +143,17 @@ class BreakingNewsProvider:
         await self._client.aclose()
 
     async def fetch_latest(self, limit: int = 20, important_only: bool = False) -> List[Dict[str, Any]]:
-        if self.fuyao_provider is not None and getattr(self.fuyao_provider, "enabled", False):
+        can_use_fuyao = (
+            self.channel_manager.is_primary_available()
+            if self.channel_manager is not None
+            else (self.fuyao_provider is not None and getattr(self.fuyao_provider, "enabled", False))
+        )
+        if can_use_fuyao and self.fuyao_provider is not None:
             try:
                 return await self.fuyao_provider.fetch_flash_news(limit=limit, important_only=important_only)
-            except Exception:
-                pass
+            except Exception as exc:
+                if self.channel_manager is not None:
+                    self.channel_manager.record_primary_failure(exc, action_name="突发快讯")
         now = time.monotonic()
         if now < self._cache[0] and self._cache[1]:
             items = self._cache[1]
@@ -185,7 +197,7 @@ class BreakingNewsProvider:
                         "ai": analysis,
                     }
                 )
-            self._cache = (now + 15.0, parsed)
+            self._cache = (now + 45.0, parsed)
             items = parsed
 
         if important_only:

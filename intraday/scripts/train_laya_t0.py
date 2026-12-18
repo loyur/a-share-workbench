@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT))
 
 from app.analytics.intraday_t0 import analyze_5m_t0_signal, build_5m_state_text  # noqa: E402
 
+DEFAULT_WATCHLIST_PATH = ROOT.parent / "watchlist.md"
 DATA_DIR = ROOT / "data"
 KLINE_DIR = DATA_DIR / "kline_5m"
 DATASETS_DIR = DATA_DIR / "datasets"
@@ -50,6 +51,97 @@ SINA_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Referer": "https://finance.sina.com.cn/",
 }
+
+
+def _infer_market(code: str) -> str | None:
+    c = str(code or "").strip()
+    if len(c) != 6 or not c.isdigit():
+        return None
+    if c.startswith(("6", "5", "9")):
+        return "sh"
+    if c.startswith(("0", "3", "1", "2")):
+        return "sz"
+    return None
+
+
+def load_watchlist_targets(watchlist_path: Path = DEFAULT_WATCHLIST_PATH) -> List[tuple[str, str, str]]:
+    if not watchlist_path.exists():
+        return []
+    targets: List[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    in_comment = False
+    for raw_line in watchlist_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if "<!--" in line:
+            in_comment = True
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if not line or line.startswith(("#", ">", "---")):
+            continue
+        m_ts = re.search(r"\b(\d{6})\.(SH|SZ|BJ)\b", line, flags=re.I)
+        if m_ts:
+            code = m_ts.group(1)
+            mkt_raw = m_ts.group(2).lower()
+            mkt = mkt_raw if mkt_raw in ("sh", "sz") else None
+            work = line[: m_ts.start()] + " " + line[m_ts.end() :]
+        else:
+            m_code = re.search(r"(?<!\d)(\d{6})(?!\d)", line)
+            if not m_code:
+                continue
+            code = m_code.group(1)
+            mkt = _infer_market(code)
+            work = line[: m_code.start()] + " " + line[m_code.end() :]
+        if mkt is None:
+            print(f"[WARN] 跳过非沪深标的 {code}（5m 历史接口仅支持沪深）")
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        work = re.sub(r"(?:成本|止盈|目标|止损|防守)[:：=]?\s*\d+(?:\.\d+)?", " ", work)
+        work = re.sub(r"(?<!\d)\d+(?:\.\d+)?\s*(?:成仓|成|%)", " ", work)
+        tokens = [t for t in re.split(r"\s+", work.strip()) if t]
+        name = tokens[0] if tokens else code
+        targets.append((code, mkt, name))
+    return targets
+
+
+def resolve_target_stocks(
+    codes_arg: str | None = None,
+    watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
+) -> List[tuple[str, str, str]]:
+    if codes_arg and str(codes_arg).strip():
+        targets: List[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        wl_names = {c: nm for c, _, nm in load_watchlist_targets(watchlist_path)}
+        for part in str(codes_arg).split(","):
+            item = part.strip()
+            if not item:
+                continue
+            if ":" in item:
+                raw_code, raw_name = item.split(":", 1)
+            else:
+                raw_code, raw_name = item, ""
+            code = raw_code.strip().split(".")[0]
+            if code in ("IM0", ""):
+                continue
+            mkt = _infer_market(code)
+            if mkt is None:
+                print(f"[WARN] 跳过非沪深或无效代码 {item}")
+                continue
+            if code in seen:
+                continue
+            seen.add(code)
+            name = raw_name.strip() or wl_names.get(code) or code
+            targets.append((code, mkt, name))
+        if targets:
+            return targets
+
+    wl_targets = load_watchlist_targets(watchlist_path)
+    if wl_targets:
+        return wl_targets
+    return [("300840", "sz", "酷特智能")]
 
 
 def _load_csv_bars(path: Path) -> Dict[str, Dict[str, Any]]:
@@ -278,12 +370,60 @@ def _balance_samples(samples: List[Dict[str, Any]], max_per_class: int = 450) ->
     return balanced, raw_counts
 
 
+def _parse_bar_dt(full_time: str) -> datetime | None:
+    try:
+        return datetime.strptime(str(full_time)[:19], "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
+
+
+def split_with_embargo(
+    samples: List[Dict[str, Any]],
+    train_ratio: float = 0.8,
+    embargo_bars: int = 4,
+    bar_minutes: int = 5,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Chronologically split samples with a per-code embargo gap to avoid label horizon leakage."""
+    ordered = sorted(samples, key=lambda x: x["full_time"])
+    n = len(ordered)
+    if n <= 1:
+        return ordered, []
+    if embargo_bars <= 0:
+        split_idx = max(1, min(n - 1, int(n * train_ratio)))
+        return ordered[:split_idx], ordered[split_idx:]
+
+    effective_n = max(2, n - embargo_bars)
+    train_end = max(1, min(n - 1, int(effective_n * train_ratio)))
+    train_rows = ordered[:train_end]
+    raw_val = ordered[train_end:]
+
+    last_train_dt: Dict[str, datetime] = {}
+    for r in train_rows:
+        dt = _parse_bar_dt(r["full_time"])
+        if dt is not None:
+            last_train_dt[str(r.get("code", ""))] = dt
+
+    embargo_delta = timedelta(minutes=int(embargo_bars) * int(bar_minutes))
+    val_rows: List[Dict[str, Any]] = []
+    for r in raw_val:
+        code = str(r.get("code", ""))
+        dt = _parse_bar_dt(r["full_time"])
+        last_dt = last_train_dt.get(code)
+        if dt is not None and last_dt is not None and dt.date() == last_dt.date():
+            if timedelta(0) <= (dt - last_dt) <= embargo_delta:
+                continue
+        val_rows.append(r)
+
+    return train_rows, val_rows
+
+
 def build_incremental_dataset(
     all_samples: List[Dict[str, Any]],
     last_bar_time: Dict[str, str] | None = None,
     replay_per_class: int = 40,
     val_replay_per_class: int = 30,
     min_new_samples: int = 12,
+    embargo_bars: int = 4,
 ) -> Dict[str, Any]:
     """
     Split samples into newly arrived bars (since watermark) + small balanced historical replay.
@@ -311,15 +451,8 @@ def build_incremental_dataset(
             "skip_reason": f"自上次训练以来仅新增 {len(new_samples)} 条5m样本（需 >= {min_new_samples} 条），跳过本次增量微调。",
         }
 
-    new_split = max(1, int(len(new_samples) * 0.8))
-    if len(new_samples) - new_split < 1 and len(new_samples) >= 2:
-        new_split = len(new_samples) - 1
-    new_train = new_samples[:new_split]
-    new_val = new_samples[new_split:]
-
-    hist_split = int(len(hist_samples) * 0.8)
-    hist_train_pool = hist_samples[:hist_split]
-    hist_val_pool = hist_samples[hist_split:]
+    new_train, new_val = split_with_embargo(new_samples, train_ratio=0.8, embargo_bars=embargo_bars)
+    hist_train_pool, hist_val_pool = split_with_embargo(hist_samples, train_ratio=0.8, embargo_bars=embargo_bars)
 
     new_train_buckets: Dict[str, List[Dict[str, Any]]] = {c: [] for c in CHOICES}
     for s in new_train:
@@ -392,6 +525,7 @@ def evaluate_model(model_dir: str, val_rows: List[Dict[str, Any]]) -> Dict[str, 
     ag = Agent(model_dir, device=device)
 
     y_true, y_pred = [], []
+    by_code: Dict[str, tuple[List[str], List[str]]] = {}
     high_conf_tot = 0
     high_conf_ok = 0
     for r in val_rows:
@@ -406,10 +540,24 @@ def evaluate_model(model_dir: str, val_rows: List[Dict[str, Any]]) -> Dict[str, 
         conf = float(ans_obj.get("answer_confidence", 0.5)) if isinstance(ans_obj, dict) else 0.5
         y_true.append(r["label"])
         y_pred.append(pred)
+        code = str(r.get("code", "UNKNOWN"))
+        ct, cp = by_code.setdefault(code, ([], []))
+        ct.append(r["label"])
+        cp.append(pred)
         if pred in ("Bullish", "Bearish") and conf >= 0.70:
             high_conf_tot += 1
             if pred == r["label"]:
                 high_conf_ok += 1
+
+    per_code: Dict[str, Dict[str, Any]] = {}
+    for code, (ct, cp) in by_code.items():
+        c_acc = sum(1 for t, p in zip(ct, cp) if t == p) / max(1, len(ct))
+        per_code[code] = {
+            "count": len(ct),
+            "acc": c_acc,
+            "macro_f1": _macro_f1(ct, cp),
+            "unique_preds": len(set(cp)),
+        }
 
     acc = sum(1 for t, p in zip(y_true, y_pred) if t == p) / max(1, len(y_true))
     return {
@@ -418,7 +566,31 @@ def evaluate_model(model_dir: str, val_rows: List[Dict[str, Any]]) -> Dict[str, 
         "unique_preds": len(set(y_pred)),
         "high_conf_tot": high_conf_tot,
         "high_conf_acc": (high_conf_ok / high_conf_tot) if high_conf_tot else None,
+        "per_code": per_code,
     }
+
+
+def should_promote_t0(
+    old_m: Dict[str, Any],
+    new_m: Dict[str, Any],
+    min_code_samples: int = 10,
+    max_code_f1_drop: float = 0.08,
+) -> tuple[bool, str]:
+    if int(new_m.get("unique_preds", 0)) < 2:
+        return False, "新模型发生类别坍缩（unique_preds < 2）"
+    if float(new_m.get("macro_f1", 0.0)) <= float(old_m.get("macro_f1", 0.0)):
+        return False, "新模型整体 Macro-F1 未超过旧版"
+
+    old_pc = old_m.get("per_code") or {}
+    new_pc = new_m.get("per_code") or {}
+    for code, n_stat in new_pc.items():
+        o_stat = old_pc.get(code)
+        if not o_stat:
+            continue
+        if int(n_stat.get("count", 0)) >= min_code_samples and int(o_stat.get("count", 0)) >= min_code_samples:
+            if float(n_stat.get("macro_f1", 0.0)) < float(o_stat.get("macro_f1", 0.0)) - max_code_f1_drop:
+                return False, f"标的 {code} Macro-F1 退化超过 {max_code_f1_drop:.2f}"
+    return True, "整体及各标的 Macro-F1 均满足晋级门禁"
 
 
 def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
@@ -438,8 +610,11 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--replay-per-class", type=int, default=40, help="Historical replay samples per class in incremental mode (default: 40)")
     parser.add_argument("--min-new-samples", type=int, default=12, help="Minimum new 5m samples required to trigger incremental update (default: 12)")
     parser.add_argument("--horizon-bars", type=int, default=4, help="Future bars horizon for labeling (default: 4 = 20 min)")
+    parser.add_argument("--embargo-bars", type=int, default=None, help="Embargo gap bars between train/val (default: same as --horizon-bars)")
+    parser.add_argument("--codes", type=str, default="", help="Comma-separated stock codes (or code:name) to train alongside IM0; defaults to watchlist.md")
+    parser.add_argument("--watchlist-file", type=Path, default=DEFAULT_WATCHLIST_PATH, help="Path to watchlist.md")
     parser.add_argument("--im-threshold", type=float, default=0.25, help="Return threshold pct for IM0 (default: 0.25)")
-    parser.add_argument("--stock-threshold", type=float, default=0.55, help="Return threshold pct for 300840 (default: 0.55)")
+    parser.add_argument("--stock-threshold", type=float, default=0.55, help="Return threshold pct for stocks (default: 0.55)")
     parser.add_argument("--no-reload", action="store_true", help="Do not call local 127.0.0.1:8790/reload after promotion")
     parser.add_argument("--no-lock", action="store_true", help="Skip lock file check (useful in isolated cloud runs)")
     return parser.parse_args(argv)
@@ -460,21 +635,29 @@ def _run_pipeline(args: argparse.Namespace) -> None:
     encoder_lr = args.encoder_lr if args.encoder_lr is not None else (5e-6 if is_incremental else 1.5e-5)
     head_lr = args.head_lr if args.head_lr is not None else (2e-5 if is_incremental else 5e-5)
 
+    embargo_bars = args.embargo_bars if args.embargo_bars is not None else args.horizon_bars
+    target_stocks = resolve_target_stocks(args.codes, watchlist_path=args.watchlist_file)
+    target_desc = "、".join(f"{nm}({c})" for c, _, nm in target_stocks)
+
     mode_label = "离线读取已有" if args.skip_sync else "同步"
     train_mode_cn = "每日增量(新K线+少量回放)" if is_incremental else "全量冷启动"
-    print(f"[1/5] {mode_label} IM0 与 酷特智能(300840) 历史5分钟K线 [模式={train_mode_cn}] (dir={kline_dir})...")
+    print(f"[1/5] {mode_label} IM0 与自选标的 [{target_desc}] 历史5分钟K线 [模式={train_mode_cn}] (dir={kline_dir})...")
     im_bars = sync_im0_5m(kline_dir=kline_dir, skip_sync=args.skip_sync)
-    kt_bars = sync_stock_5m("300840", "sz", months=6, kline_dir=kline_dir, skip_sync=args.skip_sync)
     print(f"      IM0 5m: {len(im_bars)} 根 ({im_bars[0]['full_time'][:10] if im_bars else '-'} ~ {im_bars[-1]['full_time'][:10] if im_bars else '-'})")
-    print(f"      300840 酷特智能 5m: {len(kt_bars)} 根 ({kt_bars[0]['full_time'][:10] if kt_bars else '-'} ~ {kt_bars[-1]['full_time'][:10] if kt_bars else '-'})")
 
-    im_samples = build_samples_from_bars(
+    all_samples = build_samples_from_bars(
         "IM0", "中证1000期指主力(IM)", im_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.im_threshold
     )
-    kt_samples = build_samples_from_bars(
-        "300840", "酷特智能", kt_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.stock_threshold
-    )
-    all_samples = im_samples + kt_samples
+    last_bar_time: Dict[str, str] = {"IM0": im_bars[-1]["full_time"] if im_bars else ""}
+    for code, mkt, name in target_stocks:
+        s_bars = sync_stock_5m(code, mkt, months=6, kline_dir=kline_dir, skip_sync=args.skip_sync)
+        print(f"      {code} {name} 5m: {len(s_bars)} 根 ({s_bars[0]['full_time'][:10] if s_bars else '-'} ~ {s_bars[-1]['full_time'][:10] if s_bars else '-'})")
+        last_bar_time[code] = s_bars[-1]["full_time"] if s_bars else ""
+        all_samples.extend(
+            build_samples_from_bars(
+                code, name, s_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.stock_threshold
+            )
+        )
 
     state = _load_t0_state(state_path)
     if is_incremental:
@@ -484,6 +667,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
             replay_per_class=args.replay_per_class,
             val_replay_per_class=30,
             min_new_samples=args.min_new_samples,
+            embargo_bars=embargo_bars,
         )
         if inc["skip_reason"]:
             print(f"[SKIP] {inc['skip_reason']}")
@@ -500,8 +684,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         if len(balanced) < 90:
             print("[SKIP] 均衡后有效样本不足 90 条，跳过本次训练。")
             return
-        split_idx = int(len(balanced) * 0.8)
-        train_rows, val_rows = balanced[:split_idx], balanced[split_idx:]
+        train_rows, val_rows = split_with_embargo(balanced, train_ratio=0.8, embargo_bars=embargo_bars)
 
     datasets_dir.mkdir(parents=True, exist_ok=True)
     train_csv = datasets_dir / "laya_t0_train.csv"
@@ -550,13 +733,19 @@ def _run_pipeline(args: argparse.Namespace) -> None:
     print(
         f"      新权重: Acc={new_m['acc']*100:.1f}%, Macro-F1={new_m['macro_f1']*100:.1f}%, 类别数={new_m['unique_preds']}, 高置信胜率={hc_new}"
     )
+    for code, n_stat in (new_m.get("per_code") or {}).items():
+        o_stat = (old_m.get("per_code") or {}).get(code, {})
+        o_f1 = f"{o_stat['macro_f1']*100:.1f}%" if "macro_f1" in o_stat else "--"
+        print(
+            f"      分标的 {code} (n={n_stat['count']}): 旧F1={o_f1} -> 新F1={n_stat['macro_f1']*100:.1f}%, Acc={n_stat['acc']*100:.1f}%"
+        )
 
-    promoted = new_m["unique_preds"] >= 2 and new_m["macro_f1"] > old_m["macro_f1"]
+    promoted, gate_reason = should_promote_t0(old_m, new_m)
     if promoted:
         if t0_active_dir.exists():
             shutil.rmtree(t0_active_dir)
         shutil.move(str(t0_candidate_dir), str(t0_active_dir))
-        print(f"[PROMOTED] 新版 laya_t0 验证集 Macro-F1 更优且无坍缩，已自动晋级为 {t0_active_dir}！")
+        print(f"[PROMOTED] {gate_reason}，已自动晋级为 {t0_active_dir}！")
         if not args.no_reload:
             try:
                 httpx.post("http://127.0.0.1:8790/reload?channel=t0", timeout=10.0)
@@ -565,7 +754,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
                 pass
     else:
         shutil.rmtree(t0_candidate_dir, ignore_errors=True)
-        print("[ROLLBACK] 新版 laya_t0 未超过旧版或发生类别坍缩，已自动回滚保留原模型。")
+        print(f"[ROLLBACK] {gate_reason}，已自动回滚保留原模型。")
 
     # Advance watermark so tomorrow only trains on newly arrived bars
     _save_t0_state(
@@ -576,10 +765,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
             "status": "promoted" if promoted else "rollback",
             "old_macro_f1": round(old_m["macro_f1"], 4),
             "new_macro_f1": round(new_m["macro_f1"], 4),
-            "last_bar_time": {
-                "IM0": im_bars[-1]["full_time"] if im_bars else "",
-                "300840": kt_bars[-1]["full_time"] if kt_bars else "",
-            },
+            "last_bar_time": last_bar_time,
         },
     )
 

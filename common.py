@@ -12,10 +12,44 @@ import datetime
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """同目录临时文件 + fsync + os.replace 原子写入文本"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(
+    path: Path,
+    obj: Any,
+    *,
+    indent: int = 2,
+    trailing_newline: bool = True,
+) -> None:
+    """原子写入 UTF-8 JSON 文件"""
+    text = json.dumps(obj, ensure_ascii=False, indent=indent)
+    if trailing_newline:
+        text += "\n"
+    atomic_write_text(path, text, encoding="utf-8")
+
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -290,7 +324,7 @@ def save_watchlist_entries(items: list[dict[str, Any]], path: Path = WATCHLIST_P
             body_lines.append(" ".join(parts))
 
     content = header + "\n\n" + ("\n".join(body_lines) + "\n" if body_lines else "")
-    path.write_text(content, encoding="utf-8")
+    atomic_write_text(path, content, encoding="utf-8")
 
 
 _CACHE_LOCK = threading.Lock()
@@ -406,8 +440,7 @@ def save_auto_sync_config(patch: dict[str, Any]) -> dict[str, Any]:
                 except Exception:
                     pass
         root["auto_sync"] = current
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(root, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(CONFIG_PATH, root)
     return load_auto_sync_config()
 
 
@@ -440,7 +473,7 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
             existing_dates.add(p.stem)
 
     all_dates = sorted(existing_dates | set(open_dates_iso), reverse=True)
-    recent_set = set(open_dates_iso)
+    recent_set = set(open_dates_iso) if open_dates_iso else set(all_dates[:max_days])
 
     items: list[dict[str, Any]] = []
     missing_dates: list[str] = []
@@ -518,7 +551,7 @@ def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
             status = "complete"
         elif has_data and not has_analysis:
             status = "data_only"
-            if d_iso in recent_set or d_iso >= "2026-12-09":
+            if d_iso in recent_set:
                 data_only_dates.append(d_iso)
         elif has_data and has_analysis and not has_html:
             status = "missing_report"

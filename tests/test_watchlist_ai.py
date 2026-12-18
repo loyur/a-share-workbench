@@ -318,7 +318,7 @@ class WatchlistAiTests(unittest.TestCase):
             encoding="utf-8",
         )
         app = server.create_app()
-        client = TestClient(app)
+        client = TestClient(app, headers={"X-Local-Token": app.state.api_token})
 
         with mock.patch.object(watchlist_ai, "probe_ollama", return_value=(False, [], "")):
             r_status = client.get("/api/ai/status")
@@ -366,7 +366,7 @@ class WatchlistAiTests(unittest.TestCase):
         # 测试 /api/stocks/search 缓存命中及文件更新后刷新
         sb_p.write_text(json.dumps({"rows": [{"symbol": "300840", "name": "酷特智能", "industry": "服饰"}]}, ensure_ascii=False), encoding="utf-8")
         app = server.create_app()
-        client = TestClient(app)
+        client = TestClient(app, headers={"X-Local-Token": app.state.api_token})
         self.assertEqual(len(client.get("/api/stocks/search?q=300840").json()["items"]), 1)
         sb_p.write_text(
             json.dumps(
@@ -381,6 +381,58 @@ class WatchlistAiTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(len(client.get("/api/stocks/search?q=绿岛风").json()["items"]), 1)
+
+    def test_gemini_uses_header_and_sanitizes_levels_and_atomic_write(self) -> None:
+        captured: dict = {}
+
+        class _DummyResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"candidates": [{"content": {"parts": [{"text": '{"ok": true}'}]}}]}
+
+        class _DummyClient:
+            def post(self, url, **kwargs):
+                captured["url"] = url
+                captured["kwargs"] = kwargs
+                return _DummyResp()
+
+        with mock.patch.object(watchlist_ai, "_get_http_client", return_value=_DummyClient()):
+            txt, _ = watchlist_ai._call_gemini(
+                {"gemini_api_key": "gem-secret-123", "gemini_model": "gemini-2.5-flash", "timeout_sec": 30},
+                "sys",
+                "usr",
+            )
+        self.assertEqual(txt, '{"ok": true}')
+        self.assertNotIn("params", captured["kwargs"])
+        self.assertEqual(captured["kwargs"]["headers"]["x-goog-api-key"], "gem-secret-123")
+
+        day = _sample_day_data("2026-12-16")
+        stock = day["watchlist"][0]
+        fb = watchlist_ai._generate_rule_comment(stock, day, "2026-12-16 20:00:00")
+        norm = watchlist_ai._normalize_comment(
+            {"support_level": 99.0, "resistance_level": -5.0, "technical_analysis": "ok"},
+            stock,
+            "Gemini",
+            "2026-12-16 20:00:00",
+            fb,
+        )
+        self.assertEqual(norm["support_level"], fb["support_level"])
+        self.assertEqual(norm["resistance_level"], fb["resistance_level"])
+
+        (self.cache_dir / "trade_cal.json").write_text(
+            json.dumps({"rows": [{"cal_date": "20261217", "is_open": 1}, {"cal_date": "20261218", "is_open": 1}]}),
+            encoding="utf-8",
+        )
+        (self.data_dir / "2026-12-10.json").write_text(json.dumps(_sample_day_data("2026-12-10"), ensure_ascii=False), encoding="utf-8")
+        integrity = common.check_data_integrity(max_days=2)
+        self.assertNotIn("2026-12-10", integrity["data_only_dates"])
+
+        target_p = self.base / "atomic_test.json"
+        common.atomic_write_json(target_p, {"a": 1})
+        self.assertEqual(json.loads(target_p.read_text(encoding="utf-8")), {"a": 1})
+        self.assertEqual(list(self.base.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

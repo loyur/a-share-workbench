@@ -1,4 +1,5 @@
 (() => {
+  const LOCAL_TOKEN = document.querySelector('meta[name="ashare-token"]')?.getAttribute("content") || "";
   const state = {
     theme: localStorage.getItem("ashare_theme") || "dark",
     datesInfo: null,
@@ -26,7 +27,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function fmtNum(v, d = 2) {
@@ -55,7 +57,9 @@
   }
 
   async function api(url, opts = {}) {
-    const res = await fetch(url, opts);
+    const headers = new Headers(opts.headers || {});
+    if (LOCAL_TOKEN) headers.set("X-Local-Token", LOCAL_TOKEN);
+    const res = await fetch(url, { ...opts, headers });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
@@ -112,8 +116,8 @@
       return;
     }
     const parts = [];
-    if (miss.length) parts.push(`<div>缺数据/报告：<b>${miss.slice(0, 4).join(", ")}</b>${miss.length > 4 ? " 等" : ""}</div>`);
-    if (dataOnly.length) parts.push(`<div>待补 AI 复盘：<b>${dataOnly.slice(0, 4).join(", ")}</b>${dataOnly.length > 4 ? " 等" : ""}</div>`);
+    if (miss.length) parts.push(`<div>缺数据/报告：<b>${miss.slice(0, 4).map(esc).join(", ")}</b>${miss.length > 4 ? " 等" : ""}</div>`);
+    if (dataOnly.length) parts.push(`<div>待补 AI 复盘：<b>${dataOnly.slice(0, 4).map(esc).join(", ")}</b>${dataOnly.length > 4 ? " 等" : ""}</div>`);
     box.innerHTML = `<strong>完整性检查提醒</strong>${parts.join("")}<div class="integrity-actions"><button id="btnIntegritySyncAll" class="btn btn-primary btn-sm">⚡ 一键补齐全部 (${totalPending}天)</button><button id="btnIntegrityFix" class="mini-btn">单日补跑</button></div>`;
     box.classList.remove("hidden");
     $("btnIntegritySyncAll").onclick = () => startSyncMissing();
@@ -393,7 +397,7 @@
             <span class="${pctCls(s.pct_chg)}">涨幅 <b>${fmtPct(s.pct_chg)}</b></span>
             <span>成交 <b>${fmtNum(s.amount_yi)}亿</b></span>
             <span>市值 <b>${fmtNum(s.total_mv_yi, 1)}亿</b></span>
-            <span>PE <b>${s.pe_ttm ?? "-"}</b></span>
+            <span>PE <b>${esc(s.pe_ttm ?? "-")}</b></span>
           </div>
           <div style="font-size:13px;"><strong>入选逻辑：</strong>${esc(s.logic)}</div>
           <div class="stock-tech"><strong>技术分析：</strong>${esc(resolveTechText(s, "待刷新技术面拆解"))}</div>
@@ -784,7 +788,8 @@
       try { state.activeEventSource.close(); } catch (_) {}
       state.activeEventSource = null;
     }
-    const es = new EventSource(`/api/tasks/${job_id}/stream`);
+    const tokQ = LOCAL_TOKEN ? `?token=${encodeURIComponent(LOCAL_TOKEN)}` : "";
+    const es = new EventSource(`/api/tasks/${job_id}/stream${tokQ}`);
     state.activeEventSource = es;
     es.onmessage = async (ev) => {
       const msg = JSON.parse(ev.data);

@@ -33,6 +33,8 @@ from common import (
     PICKS_HISTORY_PATH,
     REPORTS_DIR,
     WATCHLIST_PATH,
+    atomic_write_json,
+    atomic_write_text,
     FileRunLock,
     has_full_market_analysis,
 )
@@ -171,8 +173,7 @@ def update_picks_history(date_iso: str, picks: list[dict[str, Any]]):
             }
         )
     hist[date_iso] = records
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PICKS_HISTORY_PATH.write_text(json.dumps(hist, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(PICKS_HISTORY_PATH, hist, trailing_newline=False)
 
 
 def _normalize_prob_dict(tp: Any) -> dict[str, int] | None:
@@ -1066,10 +1067,11 @@ def rebuild_archive_index():
         grouped.setdefault(ym, []).append((date_iso, f"reports/{p.name}", headline, has_ana))
 
     sections = []
+    tag_pure = '<span class="tag-pure">纯数据</span>'
     for ym, items in grouped.items():
         rows = "".join(
             f'<li><a href="{esc(href)}"><strong>{esc(d)}</strong></a>'
-            f'{"" if has_ana else "<span class=\'tag-pure\'>纯数据</span>"}'
+            f'{"" if has_ana else tag_pure}'
             f'<span>{esc(hl)}</span></li>'
             for d, href, hl, has_ana in items
         )
@@ -1108,7 +1110,7 @@ def rebuild_archive_index():
 </body>
 </html>
 """
-    ARCHIVE_HTML_PATH.write_text(content, encoding="utf-8")
+    atomic_write_text(ARCHIVE_HTML_PATH, content, encoding="utf-8")
 
 
 def open_in_chrome(html_path: Path):
@@ -1254,11 +1256,11 @@ def render_date(date_iso: str, rebuild_archive: bool = True) -> dict[str, Any]:
 
         report_html_path = REPORTS_DIR / f"{date_iso}.html"
         report_md_path = REPORTS_DIR / f"{date_iso}.md"
-        report_html_path.write_text(html_out, encoding="utf-8")
-        report_md_path.write_text(md_out, encoding="utf-8")
+        atomic_write_text(report_html_path, html_out, encoding="utf-8")
+        atomic_write_text(report_md_path, md_out, encoding="utf-8")
 
         latest_html = html_out.replace('href="../历史复盘目录.html"', 'href="历史复盘目录.html"')
-        LATEST_HTML_PATH.write_text(latest_html, encoding="utf-8")
+        atomic_write_text(LATEST_HTML_PATH, latest_html, encoding="utf-8")
 
         if has_analysis and analysis.get("potential_stocks"):
             update_picks_history(date_iso, analysis.get("potential_stocks", []))

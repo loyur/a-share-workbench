@@ -43,6 +43,18 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _format_fuyao_exc(exc: Exception, timeout: float) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"Fuyao HTTP {exc.response.status_code} ({exc.request.url.path})"
+    msg = str(exc).strip()
+    err_type = type(exc).__name__
+    if msg:
+        if isinstance(exc, RuntimeError) or err_type in msg:
+            return msg
+        return f"{err_type}: {msg}"
+    return f"{err_type} (timeout={timeout}s)"
+
+
 def to_thscode(code: str) -> str | None:
     """Normalize a 6-digit A-share / index / ETF code to Fuyao thscode (e.g. 600519.SH)."""
     raw = str(code or "").strip().upper()
@@ -93,26 +105,61 @@ class FuyaoProvider(BaseMarketProvider):
             timeout=timeout,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=6),
         )
+        self.limit_stats_ttl: float = 45.0
+        self.pulse_ttl: float = 50.0
+        self.news_ttl: float = 45.0
+        self._limit_stats_cache: tuple[float, tuple[Dict[str, Any] | None, Dict[str, Any] | None]] = (
+            0.0,
+            (None, None),
+        )
+        self._limit_stats_lock = asyncio.Lock()
         self._pulse_cache: tuple[float, Dict[str, Any]] = (0.0, {})
+        self._pulse_lock = asyncio.Lock()
         self._news_cache: tuple[float, List[Dict[str, Any]]] = (0.0, [])
+        self._news_lock = asyncio.Lock()
 
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _get(self, path: str, params: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    async def _get(
+        self,
+        path: str,
+        params: Dict[str, Any] | None = None,
+        retries: int = 2,
+    ) -> Dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("未配置 fuyao_api_key")
 
+        max_attempts = max(1, retries)
         headers = {"X-api-key": self.api_key, "User-Agent": "A-Share-Workbench/2.0"}
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(max_attempts):
+            acquired = False
             try:
-                async with self._sem:
+                try:
+                    await asyncio.wait_for(self._sem.acquire(), timeout=self.timeout)
+                    acquired = True
+                except asyncio.TimeoutError as exc:
+                    raise RuntimeError(f"Fuyao 并发队列繁忙超时 (>{self.timeout}s)") from exc
+
+                try:
                     resp = await self._client.get(path, params=params, headers=headers, timeout=self.timeout)
+                finally:
+                    if acquired:
+                        self._sem.release()
+
                 if resp.status_code == 429:
                     last_err = RuntimeError("Fuyao HTTP 429 rate limited")
-                    if attempt < 2:
+                    if attempt < max_attempts - 1:
                         await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    raise last_err
+                if resp.status_code == 504:
+                    raise RuntimeError(f"Fuyao HTTP 504 Gateway Time-out ({path})")
+                if resp.status_code in (502, 503):
+                    last_err = RuntimeError(f"Fuyao HTTP {resp.status_code} ({path})")
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(0.25 * (attempt + 1))
                         continue
                     raise last_err
                 resp.raise_for_status()
@@ -121,14 +168,14 @@ class FuyaoProvider(BaseMarketProvider):
                 if code == 0:
                     return payload.get("data") or {}
                 if code == 4001:
-                    last_err = RuntimeError(f"Fuyao rate limited (code=4001)")
-                    if attempt < 2:
+                    last_err = RuntimeError("Fuyao rate limited (code=4001)")
+                    if attempt < max_attempts - 1:
                         await asyncio.sleep(0.4 * (attempt + 1))
                         continue
                     raise last_err
                 if code in (5001, 5002, 5003):
                     last_err = RuntimeError(f"Fuyao upstream error code={code}: {payload.get('message')}")
-                    if attempt < 2:
+                    if attempt < max_attempts - 1:
                         await asyncio.sleep(0.3 * (attempt + 1))
                         continue
                     raise last_err
@@ -136,25 +183,47 @@ class FuyaoProvider(BaseMarketProvider):
                 raise RuntimeError(f"Fuyao API error code={code}: {payload.get('message')}")
             except (httpx.ReadTimeout, httpx.ConnectError, httpx.RemoteProtocolError) as exc:
                 last_err = exc
-                if attempt < 2:
+                if attempt < max_attempts - 1:
                     await asyncio.sleep(0.25 * (attempt + 1))
                     continue
-                raise
+                raise RuntimeError(_format_fuyao_exc(exc, self.timeout)) from exc
         raise RuntimeError(f"Fuyao request failed: {last_err}")
+
+    async def _fetch_limit_stats_cached(
+        self, force: bool = False
+    ) -> tuple[Dict[str, Any] | None, Dict[str, Any] | None]:
+        now = time.monotonic()
+        if not force and now < self._limit_stats_cache[0]:
+            return self._limit_stats_cache[1]
+
+        async with self._limit_stats_lock:
+            now = time.monotonic()
+            if not force and now < self._limit_stats_cache[0]:
+                return self._limit_stats_cache[1]
+
+            stat_d, ld_d = await asyncio.gather(
+                self._get("/api/a-share/special-data/limit-up-statistics"),
+                self._get("/api/a-share/special-data/limit-down-pool", {"page": 1, "size": 1}),
+                return_exceptions=True,
+            )
+            stat_ok = stat_d if not isinstance(stat_d, Exception) and isinstance(stat_d, dict) else None
+            ld_ok = ld_d if not isinstance(ld_d, Exception) and isinstance(ld_d, dict) else None
+            if stat_ok is not None or ld_ok is not None:
+                res = (stat_ok, ld_ok)
+                self._limit_stats_cache = (time.monotonic() + self.limit_stats_ttl, res)
+                return res
+            if self._limit_stats_cache[1] != (None, None):
+                return self._limit_stats_cache[1]
+            return (None, None)
 
     async def fetch_indices_and_breadth(self) -> Dict[str, Any]:
         idx_codes = [to_thscode(item["code"]) for item in CORE_INDICES]
         thscodes_str = ",".join(c for c in idx_codes if c)
 
         snap_task = self._get("/api/a-share-index/prices/snapshot", {"thscodes": thscodes_str})
-        stat_task = self._get("/api/a-share/special-data/limit-up-statistics")
-        ld_task = self._get("/api/a-share/special-data/limit-down-pool", {"page": 1, "size": 1})
+        stats_task = self._fetch_limit_stats_cached(force=False)
 
-        snap_data, stat_data, ld_data = await asyncio.gather(
-            snap_task, stat_task, ld_task, return_exceptions=True
-        )
-        if isinstance(snap_data, Exception):
-            raise snap_data
+        snap_data, (stat_data, ld_data) = await asyncio.gather(snap_task, stats_task)
 
         items_map = {str(r.get("thscode", "")).upper(): r for r in (snap_data.get("item") or [])}
         indices: List[Dict[str, Any]] = []
@@ -214,6 +283,7 @@ class FuyaoProvider(BaseMarketProvider):
                 "strong_down": limit_down,
                 "total_turnover": total_turnover,
                 "estimated": False,
+                "limit_exact": True,
                 "note": "同花顺官方 Fuyao 指数快照 + 精准涨跌停统计",
             },
         }
@@ -246,19 +316,35 @@ class FuyaoProvider(BaseMarketProvider):
         return out
 
     async def fetch_market_pulse(self, force: bool = False) -> Dict[str, Any]:
-        """Fetch official Fuyao limit-up ladder, seal rate & intraday anomaly reasons (20s cache)."""
+        """Fetch official Fuyao limit-up ladder, seal rate & intraday anomaly reasons (50s cache)."""
         now = time.monotonic()
         if not force and now < self._pulse_cache[0] and self._pulse_cache[1]:
             return self._pulse_cache[1]
 
-        stat_task = self._get("/api/a-share/special-data/limit-up-statistics")
-        lu_task = self._get("/api/a-share/special-data/limit-up-pool", {"page": 1, "size": 50})
-        ld_task = self._get("/api/a-share/special-data/limit-down-pool", {"page": 1, "size": 1})
-        anom_task = self._get("/api/a-share/special-data/anomaly-analysis-list")
+        async with self._pulse_lock:
+            now = time.monotonic()
+            if not force and now < self._pulse_cache[0] and self._pulse_cache[1]:
+                return self._pulse_cache[1]
 
-        stat_d, lu_d, ld_d, anom_d = await asyncio.gather(
-            stat_task, lu_task, ld_task, anom_task, return_exceptions=True
-        )
+            stats_task = self._fetch_limit_stats_cached(force=force)
+            lu_task = self._get("/api/a-share/special-data/limit-up-pool", {"page": 1, "size": 50})
+            anom_task = self._get("/api/a-share/special-data/anomaly-analysis-list")
+
+            stats_res, lu_d, anom_d = await asyncio.gather(
+                stats_task, lu_task, anom_task, return_exceptions=True
+            )
+            if isinstance(stats_res, Exception):
+                stat_d, ld_d = None, None
+            else:
+                stat_d, ld_d = stats_res
+
+            if (
+                stat_d is None
+                and ld_d is None
+                and isinstance(lu_d, Exception)
+                and isinstance(anom_d, Exception)
+            ):
+                raise lu_d
 
         stats: Dict[str, Any] = {
             "trade_date": "",
@@ -337,7 +423,7 @@ class FuyaoProvider(BaseMarketProvider):
             "ladder": ladder_items,
             "anomalies": anomalies,
         }
-        self._pulse_cache = (now + 20.0, result)
+        self._pulse_cache = (time.monotonic() + self.pulse_ttl, result)
         return result
 
     async def fetch_flash_news(self, limit: int = 20, important_only: bool = False) -> List[Dict[str, Any]]:
@@ -345,54 +431,59 @@ class FuyaoProvider(BaseMarketProvider):
         if now < self._news_cache[0] and self._news_cache[1]:
             items = self._news_cache[1]
         else:
-            r_a, r_anom = await asyncio.gather(
-                self._get("/api/news/flash/list", {"tag_id": 21103, "seq": "0"}),
-                self._get("/api/news/flash/list", {"tag_id": 21111, "seq": "0"}),
-                return_exceptions=True,
-            )
-            merged: Dict[str, Dict[str, Any]] = {}
-            for res in (r_a, r_anom):
-                if isinstance(res, Exception) or not isinstance(res, dict):
-                    continue
-                for row in res.get("items") or []:
-                    nid = str(row.get("id") or "")
-                    if nid and nid not in merged:
-                        merged[nid] = row
-
-            if not merged:
-                raise RuntimeError("Fuyao flash news returned empty list")
-
-            parsed: List[Dict[str, Any]] = []
-            for row in sorted(merged.values(), key=lambda x: _safe_int(x.get("create_time_ms")), reverse=True):
-                title = str(row.get("title") or "").strip()
-                summary = str(row.get("summary") or "").strip()
-                raw_text = f"【{title}】{summary}" if title else summary
-                tags = [str(t.get("name", "")) for t in (row.get("tags") or []) if t.get("name")]
-                analysis = rule_analyze_news_item(raw_text, tags)
-                if any(t in ("异动", "A股") for t in tags):
-                    analysis["important"] = analysis["important"] or ("异动" in tags)
-                ts_ms = _safe_int(row.get("create_time_ms"))
-                if ts_ms > 0:
-                    dt_obj = dt.datetime.fromtimestamp(ts_ms / 1000.0)
-                    t_str = dt_obj.strftime("%H:%M:%S")
-                    full_t = dt_obj.strftime("%Y-%m-%d %H:%M:%S")
+            async with self._news_lock:
+                now = time.monotonic()
+                if now < self._news_cache[0] and self._news_cache[1]:
+                    items = self._news_cache[1]
                 else:
-                    t_str = ""
-                    full_t = ""
-                parsed.append(
-                    {
-                        "id": str(row.get("id") or ""),
-                        "time": t_str,
-                        "full_time": full_t,
-                        "title": title or (summary[:36] + ("..." if len(summary) > 36 else "")),
-                        "content": summary or title,
-                        "raw_text": raw_text,
-                        "tags": tags[:3],
-                        "ai": analysis,
-                    }
-                )
-            self._news_cache = (now + 20.0, parsed)
-            items = parsed
+                    r_a, r_anom = await asyncio.gather(
+                        self._get("/api/news/flash/list", {"tag_id": 21103, "seq": "0"}),
+                        self._get("/api/news/flash/list", {"tag_id": 21111, "seq": "0"}),
+                        return_exceptions=True,
+                    )
+                    merged: Dict[str, Dict[str, Any]] = {}
+                    for res in (r_a, r_anom):
+                        if isinstance(res, Exception) or not isinstance(res, dict):
+                            continue
+                        for row in res.get("items") or []:
+                            nid = str(row.get("id") or "")
+                            if nid and nid not in merged:
+                                merged[nid] = row
+
+                    if not merged:
+                        raise RuntimeError("Fuyao flash news returned empty list")
+
+                    parsed: List[Dict[str, Any]] = []
+                    for row in sorted(merged.values(), key=lambda x: _safe_int(x.get("create_time_ms")), reverse=True):
+                        title = str(row.get("title") or "").strip()
+                        summary = str(row.get("summary") or "").strip()
+                        raw_text = f"【{title}】{summary}" if title else summary
+                        tags = [str(t.get("name", "")) for t in (row.get("tags") or []) if t.get("name")]
+                        analysis = rule_analyze_news_item(raw_text, tags)
+                        if any(t in ("异动", "A股") for t in tags):
+                            analysis["important"] = analysis["important"] or ("异动" in tags)
+                        ts_ms = _safe_int(row.get("create_time_ms"))
+                        if ts_ms > 0:
+                            dt_obj = dt.datetime.fromtimestamp(ts_ms / 1000.0)
+                            t_str = dt_obj.strftime("%H:%M:%S")
+                            full_t = dt_obj.strftime("%Y-%m-%d %H:%M:%S")
+                        else:
+                            t_str = ""
+                            full_t = ""
+                        parsed.append(
+                            {
+                                "id": str(row.get("id") or ""),
+                                "time": t_str,
+                                "full_time": full_t,
+                                "title": title or (summary[:36] + ("..." if len(summary) > 36 else "")),
+                                "content": summary or title,
+                                "raw_text": raw_text,
+                                "tags": tags[:3],
+                                "ai": analysis,
+                            }
+                        )
+                    self._news_cache = (time.monotonic() + self.news_ttl, parsed)
+                    items = parsed
 
         if important_only:
             return [x for x in items if x["ai"]["important"]][:limit]
@@ -421,7 +512,11 @@ class FuyaoProvider(BaseMarketProvider):
         if not self.enabled:
             return {"ok": False, "latency_ms": 0.0, "error": "未配置 fuyao_api_key"}
         try:
-            await self._get("/api/a-share-index/prices/snapshot", {"thscodes": "000001.SH"})
+            await self._get("/api/a-share-index/prices/snapshot", {"thscodes": "000001.SH"}, retries=1)
             return {"ok": True, "latency_ms": round((time.perf_counter() - t0) * 1000, 1), "error": None}
         except Exception as exc:
-            return {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000, 1), "error": str(exc)}
+            return {
+                "ok": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "error": _format_fuyao_exc(exc, self.timeout),
+            }

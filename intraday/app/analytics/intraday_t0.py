@@ -270,7 +270,15 @@ def analyze_5m_t0_signal(
     recent20 = bars[-20:]
     recent_low = min(b["low"] for b in recent20)
     recent_high = max(b["high"] for b in recent20)
-    tr_list = [max(b["high"] - b["low"], abs(b["high"] - prev["close"])) for b in bars[-10:]]
+    tr_bars = bars[-11:]
+    tr_list = [
+        max(
+            cur["high"] - cur["low"],
+            abs(cur["high"] - pre["close"]),
+            abs(cur["low"] - pre["close"]),
+        )
+        for pre, cur in zip(tr_bars[:-1], tr_bars[1:])
+    ]
     atr5 = sum(tr_list) / max(1, len(tr_list))
 
     # Low-buy zone: anchor between lower BOLL & recent swing support

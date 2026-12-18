@@ -151,6 +151,31 @@ class CloudAiUnifiedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sig["engine"], "5m共振 + Laya (laya-t0)")
         self.assertEqual(sig["action_type"], "buy")
 
+    async def test_gemini_uses_header_instead_of_query(self) -> None:
+        captured: dict = {}
+
+        class _DummyResp:
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return {"candidates": [{"content": {"parts": [{"text": '{"stance":"震荡"}'}]}}]}
+
+        async def _fake_post(url, **kwargs):
+            captured["url"] = url
+            captured["kwargs"] = kwargs
+            return _DummyResp()
+
+        with mock.patch.object(self.engine._client, "post", side_effect=_fake_post):
+            txt, _ = await self.engine._call_gemini(
+                {"gemini_api_key": "gem-local-key", "gemini_model": "gemini-2.5-flash", "timeout_sec": 20},
+                "sys",
+                "usr",
+            )
+        self.assertIn("震荡", txt)
+        self.assertNotIn("params", captured["kwargs"])
+        self.assertEqual(captured["kwargs"]["headers"]["x-goog-api-key"], "gem-local-key")
+
 
 if __name__ == "__main__":
     unittest.main()

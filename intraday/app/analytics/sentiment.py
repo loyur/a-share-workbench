@@ -1,19 +1,68 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List
+
+
+DEFAULT_TRADE_CAL_PATH = (
+    Path(__file__).resolve().parent.parent.parent.parent / "data" / "cache" / "trade_cal.json"
+)
+_TRADE_CAL_CACHE: Dict[str, Any] = {"path": "", "mtime": -1.0, "map": {}}
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, val))
 
 
-def get_trading_session_status() -> Dict[str, str]:
-    now = datetime.now()
-    weekday = now.weekday()
-    hhmm = now.strftime("%H:%M")
-    if weekday >= 5:
+def _load_trade_cal_map(cal_path: Path | None = None) -> Dict[str, int]:
+    path = cal_path or DEFAULT_TRADE_CAL_PATH
+    try:
+        if not path.exists():
+            return {}
+        mtime = path.stat().st_mtime
+        path_str = str(path)
+        if _TRADE_CAL_CACHE["path"] == path_str and _TRADE_CAL_CACHE["mtime"] == mtime:
+            return _TRADE_CAL_CACHE["map"]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rows = data.get("rows") if isinstance(data, dict) else []
+        cal_map: Dict[str, int] = {}
+        for row in rows or []:
+            d = str(row.get("cal_date") or "").strip()
+            if len(d) == 8 and row.get("is_open") is not None:
+                cal_map[d] = 1 if int(row["is_open"]) == 1 else 0
+        _TRADE_CAL_CACHE["path"] = path_str
+        _TRADE_CAL_CACHE["mtime"] = mtime
+        _TRADE_CAL_CACHE["map"] = cal_map
+        return cal_map
+    except Exception:
+        return {}
+
+
+def is_trading_day(now: datetime | None = None, cal_path: Path | None = None) -> tuple[bool, str]:
+    dt = now or datetime.now()
+    cal_map = _load_trade_cal_map(cal_path)
+    key = dt.strftime("%Y%m%d")
+    if key in cal_map:
+        if cal_map[key] == 1:
+            return True, "open"
+        return False, ("weekend" if dt.weekday() >= 5 else "holiday")
+    if dt.weekday() >= 5:
+        return False, "weekend"
+    return True, "open"
+
+
+def get_trading_session_status(
+    now: datetime | None = None, cal_path: Path | None = None
+) -> Dict[str, str]:
+    dt = now or datetime.now()
+    is_open, reason = is_trading_day(dt, cal_path=cal_path)
+    if not is_open:
+        if reason == "holiday":
+            return {"code": "closed", "label": "法定节假日休市（展示最近交易日数据）"}
         return {"code": "closed", "label": "周末休市（展示最近交易日数据）"}
+    hhmm = dt.strftime("%H:%M")
     if "09:15" <= hhmm < "09:30":
         return {"code": "auction", "label": "集合竞价"}
     if "09:30" <= hhmm <= "11:30":
@@ -25,7 +74,9 @@ def get_trading_session_status() -> Dict[str, str]:
     return {"code": "closed", "label": "已收盘（展示当日收盘数据）"}
 
 
-def _get_intraday_volume_progress() -> float:
+def _get_intraday_volume_progress(
+    now: datetime | None = None, cal_path: Path | None = None
+) -> float:
     """
     Estimate cumulative share (0.0 - 1.0) of full-day A-share volume elapsed so far,
     using a realistic U-shaped intraday distribution:
@@ -34,10 +85,10 @@ def _get_intraday_volume_progress() -> float:
       13:00-14:30 (90m) -> 84%
       14:30-15:00 (30m) -> 100%
     """
-    now = datetime.now()
-    if now.weekday() >= 5:
+    dt = now or datetime.now()
+    if not is_trading_day(dt, cal_path=cal_path)[0]:
         return 1.0
-    mins = now.hour * 60 + now.minute
+    mins = dt.hour * 60 + dt.minute
     if mins < 9 * 60 + 30:
         return 0.0
     if mins <= 10 * 60:
@@ -132,14 +183,16 @@ def compute_bull_bear_analysis(
 
     # 3. Main capital flow score (0-100): +/- 25B RMB (250亿) maps to +/- 50 points
     main_net_yi = float(flow_summary.get("main", 0.0)) / 1e8
-    super_net_yi = float(flow_summary.get("super", 0.0)) / 1e8
+    super_raw = flow_summary.get("super")
+    super_net_yi = (float(super_raw) / 1e8) if super_raw is not None else None
     recent_15m_yi = float(flow_summary.get("recent_15m_delta", 0.0)) / 1e8
     flow_score = _clamp(50.0 + main_net_yi * 0.20 + recent_15m_yi * 0.60)
 
     # 4. Limit-up / sector consensus score (0-100)
     limit_up = int(breadth.get("limit_up", 0))
     limit_down = int(breadth.get("limit_down", 0))
-    if not breadth.get("estimated") and (limit_up + limit_down) > 0:
+    has_exact_limits = bool(breadth.get("limit_exact")) or not breadth.get("estimated")
+    if has_exact_limits and (limit_up + limit_down) > 0:
         lu_ratio = limit_up / (limit_up + limit_down)
         consensus_score = _clamp(lu_ratio * 100.0)
     else:
@@ -228,7 +281,7 @@ def compute_bull_bear_analysis(
         },
         "super_vs_main_yi": {
             "main": round(main_net_yi, 2),
-            "super": round(super_net_yi, 2),
+            "super": round(super_net_yi, 2) if super_net_yi is not None else None,
             "recent_15m": round(recent_15m_yi, 2),
         },
         "signals": signals[:6],

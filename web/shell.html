@@ -162,6 +162,12 @@
 
   <script>
     (() => {
+      const LOCAL_TOKEN = document.querySelector('meta[name="ashare-token"]')?.getAttribute("content") || "";
+      const apiFetch = (url, opts = {}) => {
+        const headers = new Headers(opts.headers || {});
+        if (LOCAL_TOKEN) headers.set("X-Local-Token", LOCAL_TOKEN);
+        return fetch(url, { ...opts, headers });
+      };
       const state = {
         activeTab: "review",
         theme: localStorage.getItem("ashare_theme") || "dark",
@@ -205,7 +211,7 @@
         $("intradayLoading").classList.remove("hidden");
         $("intradayLoadingText").textContent = "正在启动盘中双通道行情服务 (8787)...";
         try {
-          const res = await fetch("/api/workbench/intraday/ensure", { method: "POST" });
+          const res = await apiFetch("/api/workbench/intraday/ensure", { method: "POST" });
           const info = await res.json();
           if (!res.ok || !info.url) throw new Error(info.detail || "启动失败");
           state.intradayOrigin = info.url;
@@ -220,10 +226,13 @@
           const frame = $("intradayFrame");
           frame.onload = () => {
             $("intradayLoading").classList.add("hidden");
-            frame.contentWindow?.postMessage({ type: "visibility", active: state.activeTab === "intraday" }, "*");
+            if (LOCAL_TOKEN && state.intradayOrigin) {
+              frame.contentWindow?.postMessage({ type: "set-review-token", token: LOCAL_TOKEN }, state.intradayOrigin);
+            }
+            frame.contentWindow?.postMessage({ type: "visibility", active: state.activeTab === "intraday" }, state.intradayOrigin || "*");
             if (state.pendingStock) {
               setTimeout(() => {
-                frame.contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, "*");
+                frame.contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, state.intradayOrigin || "*");
                 state.pendingStock = null;
               }, 350);
             }
@@ -259,15 +268,18 @@
       };
 
       window.addEventListener("message", async (e) => {
+        if (e.origin !== window.location.origin && (!state.intradayOrigin || e.origin !== state.intradayOrigin)) {
+          return;
+        }
         const msg = e.data || {};
         if (msg.type === "open-intraday-stock" && msg.code) {
           await switchTab("intraday", { stock: msg.code, name: msg.name || "" });
         } else if (msg.type === "watchlist-updated") {
           if (state.intradayLoaded) {
             try {
-              const res = await fetch("/api/watchlist");
+              const res = await apiFetch("/api/watchlist");
               const data = await res.json();
-              $("intradayFrame").contentWindow?.postMessage({ type: "sync-watchlist", items: data.items || [] }, "*");
+              $("intradayFrame").contentWindow?.postMessage({ type: "sync-watchlist", items: data.items || [] }, state.intradayOrigin || "*");
             } catch (_) {}
           }
         } else if (msg.type === "intraday-watchlist-changed") {
@@ -298,7 +310,7 @@
         const reqStock = params.get("stock") || "";
 
         try {
-          const st = await (await fetch("/api/workbench/status")).json();
+          const st = await (await apiFetch("/api/workbench/status")).json();
           $("sessionTag").textContent = st.session_label || "就绪";
           if (st.intraday_online) {
             const b = $("engineStatus");

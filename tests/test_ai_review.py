@@ -135,6 +135,10 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
         self.lock_patch.start()
 
     def tearDown(self) -> None:
+        with server.JOBS_LOCK:
+            server.ACTIVE_SYNC_JOB_ID = None
+            server.ACTIVE_TASK_JOB_ID = None
+            server.JOBS.clear()
         self.lock_patch.stop()
         for p in reversed(self.patches):
             p.stop()
@@ -214,7 +218,7 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
         (self.data_dir / "2026-12-16.json").write_text(json.dumps(_rich_day_data("2026-12-16"), ensure_ascii=False), encoding="utf-8")
 
         app = server.create_app()
-        client = TestClient(app)
+        client = TestClient(app, headers={"X-Local-Token": app.state.api_token})
 
         # 1. 测试 POST /api/ai/review/{date_iso}
         with mock.patch.object(ai_review, "_fetch_today_flash_news", return_value=[]):
@@ -247,7 +251,7 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
         self.assertEqual(default_cfg["ai_mode"], "full")
 
         app = server.create_app(enable_auto_sync=False)
-        client = TestClient(app)
+        client = TestClient(app, headers={"X-Local-Token": app.state.api_token})
 
         r_get = client.get("/api/tasks/auto-sync/status")
         self.assertEqual(r_get.status_code, 200)
@@ -280,6 +284,82 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
                 if server.ACTIVE_SYNC_JOB_ID == r1["job_id"]:
                     server.JOBS[r1["job_id"]]["status"] = "done"
                     server.ACTIVE_SYNC_JOB_ID = None
+
+    def test_full_review_respects_configured_timeout(self) -> None:
+        date_iso = "2026-12-16"
+        (self.data_dir / f"{date_iso}.json").write_text(json.dumps(_rich_day_data(date_iso), ensure_ascii=False), encoding="utf-8")
+        self.config_path.write_text(json.dumps({"ai_review": {"timeout_sec": 35}}), encoding="utf-8")
+
+        with mock.patch.object(ai_review, "_fetch_today_flash_news", return_value=[]), \
+             mock.patch.object(watchlist_ai, "call_configured_llm", return_value=(None, "内置量化规则引擎（兜底）", None)) as mock_llm:
+            ai_review.generate_full_review(date_iso, rerender=False)
+        self.assertEqual(mock_llm.call_args.kwargs.get("timeout_override"), 35)
+
+    def test_scheduler_cooldown_uses_finish_time(self) -> None:
+        import time as pytime
+        (self.cache_dir / "trade_cal.json").write_text(
+            json.dumps({"rows": [{"cal_date": "20261215", "is_open": 1}]}),
+            encoding="utf-8",
+        )
+        common.save_auto_sync_config({"enabled": True})
+        sched = server.AutoSyncScheduler()
+        with mock.patch.object(server, "_run_batch_sync_thread"):
+            r1 = sched.run_once(trigger="auto")
+            jid = r1["job_id"]
+        with server.JOBS_LOCK:
+            server.JOBS[jid]["status"] = "error"
+            server.JOBS[jid]["finished_mono"] = pytime.monotonic()
+            if server.ACTIVE_SYNC_JOB_ID == jid:
+                server.ACTIVE_SYNC_JOB_ID = None
+        sched._last_fail_ts = pytime.monotonic() - 900.0
+        r2 = sched.run_once(trigger="auto")
+        self.assertEqual(r2["status"], "cooldown")
+
+    def test_tasks_run_dedup_timeout_and_local_security(self) -> None:
+        app = server.create_app(enable_auto_sync=False)
+        unauth_client = TestClient(app)
+        self.assertEqual(unauth_client.get("/api/health").status_code, 200)
+        self.assertEqual(unauth_client.post("/api/tasks/run", json={"date": "2026-12-16", "mode": "render_only"}).status_code, 403)
+        self.assertEqual(
+            unauth_client.get(
+                "/api/dates",
+                headers={"X-Local-Token": app.state.api_token, "Host": "evil.com"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            unauth_client.get(
+                "/api/dates",
+                headers={"X-Local-Token": app.state.api_token, "Origin": "https://evil.com"},
+            ).status_code,
+            403,
+        )
+
+        client = TestClient(app, headers={"X-Local-Token": app.state.api_token})
+        with mock.patch.object(server, "_run_job_thread"):
+            r1 = client.post("/api/tasks/run", json={"date": "2026-12-16", "mode": "render_only"})
+            self.assertEqual(r1.status_code, 200)
+            jid = r1.json()["job_id"]
+            r2 = client.post("/api/tasks/run", json={"date": "2026-12-16", "mode": "render_only"})
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.json()["job_id"], jid)
+            self.assertTrue(r2.json()["already_running"])
+            r3 = client.post("/api/tasks/run", json={"date": "2026-12-15", "mode": "render_only"})
+            self.assertEqual(r3.status_code, 409)
+        with server.JOBS_LOCK:
+            server.JOBS[jid]["status"] = "done"
+            server.ACTIVE_TASK_JOB_ID = None
+
+        logs: list[str] = []
+        with self.assertRaises(TimeoutError):
+            server._run_subprocess_with_timeout(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                cwd=str(self.base),
+                env=dict(server.os.environ),
+                timeout_sec=0.2,
+                append_log=logs.append,
+            )
+        self.assertTrue(any("TIMEOUT:" in line for line in logs))
 
 
 if __name__ == "__main__":

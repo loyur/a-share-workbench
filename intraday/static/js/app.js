@@ -2,6 +2,20 @@
   const _urlParams = new URLSearchParams(window.location.search);
   const EMBEDDED = _urlParams.get("embedded") === "1";
   const REVIEW_API = (_urlParams.get("review_api") || "").replace(/\/+$/, "");
+  const LOCAL_TOKEN = document.querySelector('meta[name="ashare-token"]')?.getAttribute("content") || "";
+  let REVIEW_TOKEN = LOCAL_TOKEN;
+
+  function localFetch(url, opts = {}) {
+    const headers = new Headers(opts.headers || {});
+    if (LOCAL_TOKEN) headers.set("X-Local-Token", LOCAL_TOKEN);
+    return fetch(url, { ...opts, headers });
+  }
+
+  function reviewFetch(url, opts = {}) {
+    const headers = new Headers(opts.headers || {});
+    if (REVIEW_TOKEN) headers.set("X-Local-Token", REVIEW_TOKEN);
+    return fetch(url, { ...opts, headers });
+  }
   const DEFAULT_WATCHLIST = ["300840", "600519", "300750", "002594", "601318"];
   const STORAGE_KEY = "a_share_workbench_watchlist_v2";
 
@@ -28,8 +42,8 @@
     selectedIndex: "000001",
     selectedStock: initialWatchlist[0] || "600519",
     sectorKind: "industry",
-    refreshMs: 10000,
-    effectiveRefreshMs: 10000,
+    refreshMs: 20000,
+    effectiveRefreshMs: 20000,
     pausedByShell: false,
     timerId: null,
     lastData: null,
@@ -77,7 +91,7 @@
   async function syncWatchlistToReview(action, code, name = "") {
     if (!REVIEW_API || !/^\d{6}$/.test(code)) return;
     try {
-      await fetch(`${REVIEW_API}/api/watchlist/sync-codes`, {
+      await reviewFetch(`${REVIEW_API}/api/watchlist/sync-codes`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, symbol: code, name }),
@@ -91,7 +105,7 @@
   async function syncWatchlistFromReview() {
     if (!REVIEW_API) return;
     try {
-      const res = await fetch(`${REVIEW_API}/api/watchlist`);
+      const res = await reviewFetch(`${REVIEW_API}/api/watchlist`);
       if (!res.ok) return;
       const data = await res.json();
       const items = (data.items || []).filter((it) => /^\d{6}$/.test(String(it.symbol || "")));
@@ -203,10 +217,10 @@
       .map((idx) => {
         const cls = colorCls(idx.pct);
         return `
-          <div class="index-card" data-code="${idx.code}">
+          <div class="index-card" data-code="${escapeHtml(idx.code)}">
             <div class="idx-head">
-              <span class="idx-name">${idx.name}</span>
-              <span class="idx-code">${idx.code}</span>
+              <span class="idx-name">${escapeHtml(idx.name)}</span>
+              <span class="idx-code">${escapeHtml(idx.code)}</span>
             </div>
             <div class="idx-price ${cls}">${idx.price.toFixed(2)}</div>
             <div class="idx-meta">
@@ -279,11 +293,11 @@
     const sel = document.getElementById("stockTrendSelect");
     if (!sel) return;
     const wlOpts = state.watchlist
-      .map((code) => `<option value="${code}">${state.watchlistMap[code] || code} (${code})</option>`)
+      .map((code) => `<option value="${escapeHtml(code)}">${escapeHtml(state.watchlistMap[code] || code)} (${escapeHtml(code)})</option>`)
       .join("");
     const etfOpts = state.topEtfs
       .filter((e) => !state.watchlist.includes(e.code))
-      .map((e) => `<option value="${e.code}">${e.leader_name || e.name} (${e.code})</option>`)
+      .map((e) => `<option value="${escapeHtml(e.code)}">${escapeHtml(e.leader_name || e.name)} (${escapeHtml(e.code)})</option>`)
       .join("");
 
     let extraOpt = "";
@@ -291,7 +305,7 @@
     const inEtf = state.topEtfs.some((e) => e.code === state.selectedStock);
     if (!inWl && !inEtf && state.selectedStock) {
       const nm = (state.lastData?.stock_trend?.code === state.selectedStock && state.lastData.stock_trend.name) || state.selectedStock;
-      extraOpt = `<optgroup label="当前查看"><option value="${state.selectedStock}">${nm} (${state.selectedStock})</option></optgroup>`;
+      extraOpt = `<optgroup label="当前查看"><option value="${escapeHtml(state.selectedStock)}">${escapeHtml(nm)} (${escapeHtml(state.selectedStock)})</option></optgroup>`;
     }
 
     sel.innerHTML = `
@@ -416,8 +430,9 @@
     document.getElementById("barFlat").style.width = `${flatPct.toFixed(1)}%`;
     document.getElementById("barDown").style.width = `${downPct.toFixed(1)}%`;
 
-    document.getElementById("limitUp").textContent = breadth.estimated ? "--" : `${breadth.limit_up}`;
-    document.getElementById("limitDown").textContent = breadth.estimated ? "--" : `${breadth.limit_down}`;
+    const hasExactLimits = Boolean(breadth.limit_exact) || !breadth.estimated;
+    document.getElementById("limitUp").textContent = hasExactLimits ? `${breadth.limit_up}` : "--";
+    document.getElementById("limitDown").textContent = hasExactLimits ? `${breadth.limit_down}` : "--";
     document.getElementById("styleLabel").textContent = analysis.style.label;
 
     const sigEl = document.getElementById("signalList");
@@ -427,10 +442,10 @@
       sigEl.innerHTML = analysis.signals
         .map(
           (s) => `
-          <div class="signal-item ${s.type}">
+          <div class="signal-item ${escapeHtml(s.type)}">
             <div>
-              <span class="signal-title">${s.title}</span>
-              <span class="muted">${s.detail}</span>
+              <span class="signal-title">${escapeHtml(s.title)}</span>
+              <span class="muted">${escapeHtml(s.detail)}</span>
             </div>
           </div>
         `
@@ -445,9 +460,15 @@
     mainEl.textContent = fmtYi(s.main);
     mainEl.className = `kpi-value ${colorCls(s.main)}`;
 
+    const hasBreakdown = s.breakdown_available !== false && s.super !== null && s.super !== undefined;
     const superEl = document.getElementById("kpiSuperFlow");
-    superEl.textContent = fmtYi(s.super);
-    superEl.className = `kpi-value ${colorCls(s.super)}`;
+    if (hasBreakdown) {
+      superEl.textContent = fmtYi(s.super);
+      superEl.className = `kpi-value ${colorCls(s.super)}`;
+    } else {
+      superEl.textContent = "无分档数据";
+      superEl.className = "kpi-value";
+    }
 
     const badge15 = document.getElementById("recent15mBadge");
     if (s.has_intraday_series) {
@@ -460,7 +481,9 @@
 
     document.getElementById("flowNote").textContent = s.note || "口径：沪深两市实时分档资金净流入（亿元）";
 
-    const vals = [s.super, s.large, s.medium, s.small].map((v) => Number((v / 1e8).toFixed(2)));
+    const categories = hasBreakdown ? ["超大单", "大单", "中单", "小单"] : ["主力净流入(汇总)"];
+    const rawVals = hasBreakdown ? [s.super, s.large, s.medium, s.small] : [s.main];
+    const vals = rawVals.map((v) => Number((Number(v || 0) / 1e8).toFixed(2)));
     state.charts.flowBar.setOption({
       grid: { top: 20, bottom: 24, left: 42, right: 14 },
       tooltip: {
@@ -472,7 +495,7 @@
       },
       xAxis: {
         type: "category",
-        data: ["超大单", "大单", "中单", "小单"],
+        data: categories,
         axisLine: { lineStyle: { color: "#2a3954" } },
         axisLabel: { color: "#9eb0cc", fontSize: 11 },
       },
@@ -936,11 +959,11 @@
         .map(
           (r) => `
         <tr>
-          <td><strong>${r.name}</strong></td>
+          <td><strong>${escapeHtml(r.name)}</strong></td>
           <td class="num ${colorCls(r.pct)}">${fmtPct(r.pct)}</td>
           <td class="num ${colorCls(r.main_net)}">${fmtYi(r.main_net)}</td>
           <td class="num ${colorCls(r.main_ratio)}">${fmtPct(r.main_ratio)}</td>
-          <td>${r.leader} <span class="${colorCls(r.leader_pct)}">${r.leader !== "-" ? fmtPct(r.leader_pct) : ""}</span></td>
+          <td>${escapeHtml(r.leader)} <span class="${colorCls(r.leader_pct)}">${r.leader !== "-" ? fmtPct(r.leader_pct) : ""}</span></td>
         </tr>
       `
         )
@@ -964,14 +987,14 @@
         return `
           <div class="ch-card ${isActive ? "active" : ""}">
             <div class="ch-top">
-              <span class="ch-name"><span class="dot ${dotCls}" style="margin-right:6px;"></span>${c.label}</span>
-              <span class="badge ${isActive ? "badge-info" : "badge-neutral"}">${isActive ? "生效中" : statusText}</span>
+              <span class="ch-name"><span class="dot ${dotCls}" style="margin-right:6px;"></span>${escapeHtml(c.label)}</span>
+              <span class="badge ${isActive ? "badge-info" : "badge-neutral"}">${isActive ? "生效中" : escapeHtml(statusText)}</span>
             </div>
             <div class="ch-meta">
-              <span>状态：${statusText}</span>
+              <span>状态：${escapeHtml(statusText)}</span>
               <span>成功 ${c.success_count} / 失败 ${c.error_count}</span>
             </div>
-            ${c.last_error ? `<div class="down-text" style="font-size:11px;margin-top:4px;">最近错误：${c.last_error}</div>` : ""}
+            ${c.last_error ? `<div class="down-text" style="font-size:11px;margin-top:4px;">最近错误：${escapeHtml(c.last_error)}</div>` : ""}
           </div>
         `;
       })
@@ -980,7 +1003,7 @@
     const logs = chStatus.events || [];
     const logEl = document.getElementById("eventLogList");
     logEl.innerHTML = logs.length
-      ? logs.map((e) => `<li><strong>${e.time}</strong> · ${e.message}</li>`).join("")
+      ? logs.map((e) => `<li><strong>${escapeHtml(e.time)}</strong> · ${escapeHtml(e.message)}</li>`).join("")
       : `<li>暂无切换事件，主通道稳定运行中</li>`;
   }
 
@@ -990,7 +1013,7 @@
     const subEl = document.getElementById("stockTrendSubtitle");
     subEl.textContent = "加载个股/ETF分时中...";
     try {
-      const res = await fetch(`/api/trend?index_code=${encodeURIComponent(stockCode)}`, {
+      const res = await localFetch(`/api/trend?index_code=${encodeURIComponent(stockCode)}`, {
         signal: state.stockTrendAbort.signal,
       });
       if (!res.ok) throw new Error("个股分时拉取失败");
@@ -1014,7 +1037,7 @@
       const url = `/api/dashboard?index_code=${encodeURIComponent(state.selectedIndex)}&stock_code=${encodeURIComponent(
         state.selectedStock
       )}&sector_limit=10${force ? "&force=true" : ""}`;
-      const res = await fetch(url, { signal: state.dashboardAbort.signal });
+      const res = await localFetch(url, { signal: state.dashboardAbort.signal });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
         throw new Error(err.detail || "拉取行情失败");
@@ -1064,7 +1087,7 @@
       const url = `/api/watchlist?codes=${encodeURIComponent(state.watchlist.join(","))}${
         force ? "&force=true" : ""
       }`;
-      const res = await fetch(url);
+      const res = await localFetch(url);
       if (!res.ok) throw new Error("自选股拉取失败");
       const data = await res.json();
       if (!data.items.length) {
@@ -1079,8 +1102,8 @@
       tbody.innerHTML = data.items
         .map(
           (item) => `
-        <tr class="wl-row ${item.code === state.selectedStock ? "active" : ""}" data-code="${item.code}">
-          <td><strong>${item.name}</strong> <span class="muted">${item.code}</span></td>
+        <tr class="wl-row ${item.code === state.selectedStock ? "active" : ""}" data-code="${escapeHtml(item.code)}">
+          <td><strong>${escapeHtml(item.name)}</strong> <span class="muted">${escapeHtml(item.code)}</span></td>
           <td class="num ${colorCls(item.pct)}">${item.price.toFixed(2)}</td>
           <td class="num ${colorCls(item.pct)}">${fmtPct(item.pct)}</td>
           <td class="num">${item.turnover_rate.toFixed(2)}%</td>
@@ -1088,8 +1111,8 @@
           <td class="num ${colorCls(item.main_net)}">${fmtYi(item.main_net)}</td>
           <td class="num ${colorCls(item.main_ratio)}">${fmtPct(item.main_ratio)}</td>
           <td class="num">
-            <button class="view-btn" data-code="${item.code}">分时</button>
-            <button class="del-btn" data-code="${item.code}">移除</button>
+            <button class="view-btn" data-code="${escapeHtml(item.code)}">分时</button>
+            <button class="del-btn" data-code="${escapeHtml(item.code)}">移除</button>
           </td>
         </tr>
       `
@@ -1121,7 +1144,7 @@
 
   async function fetchFuyaoPulse(force = false) {
     try {
-      const res = await fetch(`/api/fuyao/pulse?force=${force}`);
+      const res = await localFetch(`/api/fuyao/pulse?force=${force}`);
       if (!res.ok) return;
       const data = await res.json();
       renderFuyaoPulse(data);
@@ -1142,13 +1165,19 @@
     }
 
     const st = data.stats || {};
-    badgesEl.innerHTML = [
+    const badges = [
       `<span class="badge badge-bull">涨停 ${st.limit_up ?? 0}</span>`,
       `<span class="badge badge-bear">跌停 ${st.limit_down ?? 0}</span>`,
       `<span class="badge badge-neutral">炸板 ${st.broken_limit ?? 0}</span>`,
       `<span class="badge badge-info">封板率 ${Number(st.seal_rate_pct || 0).toFixed(1)}%</span>`,
       `<span class="badge badge-bull">最高 ${st.max_board ?? 0} 板</span>`,
-    ].join("");
+    ];
+    if (data.paused_reason || data.stale) {
+      badges.push(
+        `<span class="badge badge-neutral" title="${escapeHtml(data.paused_reason || data.error || "使用缓存")}">已降级/缓存</span>`
+      );
+    }
+    badgesEl.innerHTML = badges.join("");
 
     const ladder = data.ladder || [];
     if (!ladder.length) {
@@ -1164,12 +1193,12 @@
         .map(
           ([lvl, arr]) => `
         <div class="ladder-row">
-          <span class="ladder-level">${lvl}</span>
+          <span class="ladder-level">${escapeHtml(lvl)}</span>
           <div class="ladder-pills">
             ${arr
               .map(
                 (s) =>
-                  `<span class="ladder-pill" data-code="${s.code}" title="${s.reason || ""}｜封单 ${fmtYi(s.seal_money, false)}｜${s.limit_up_time}"><b>${s.name}</b> <span class="muted">${s.code}</span></span>`
+                  `<span class="ladder-pill" data-code="${escapeHtml(s.code)}" title="${escapeHtml(s.reason || "")}｜封单 ${escapeHtml(fmtYi(s.seal_money, false))}｜${escapeHtml(s.limit_up_time)}"><b>${escapeHtml(s.name)}</b> <span class="muted">${escapeHtml(s.code)}</span></span>`
               )
               .join("")}
           </div>
@@ -1188,9 +1217,9 @@
       anomEl.innerHTML = anomalies
         .map(
           (a) => `
-        <div class="anomaly-item" data-code="${a.code}" title="点击切换右图看分时与逐笔">
-          <div class="anomaly-head"><strong>${a.name} <span class="muted">${a.code}</span></strong><span class="badge badge-info">看分时</span></div>
-          <div class="anomaly-text">${a.summary || a.content || ""}</div>
+        <div class="anomaly-item" data-code="${escapeHtml(a.code)}" title="点击切换右图看分时与逐笔">
+          <div class="anomaly-head"><strong>${escapeHtml(a.name)} <span class="muted">${escapeHtml(a.code)}</span></strong><span class="badge badge-info">看分时</span></div>
+          <div class="anomaly-text">${escapeHtml(a.summary || a.content || "")}</div>
         </div>`
         )
         .join("");
@@ -1227,9 +1256,10 @@
   function showToast(title, detail, type = "info") {
     const box = document.getElementById("toastContainer");
     if (!box) return;
+    const safeType = ["info", "warn", "bull", "bear"].includes(type) ? type : "info";
     const el = document.createElement("div");
-    el.className = `toast ${type}`;
-    el.innerHTML = `<div style="font-weight:700;margin-bottom:2px;">${title}</div><div class="muted">${detail}</div>`;
+    el.className = `toast ${safeType}`;
+    el.innerHTML = `<div style="font-weight:700;margin-bottom:2px;">${escapeHtml(title)}</div><div class="muted">${escapeHtml(detail)}</div>`;
     box.prepend(el);
     setTimeout(() => el.remove(), 6500);
   }
@@ -1300,7 +1330,7 @@
       `- **多空综合评分**：**${d.analysis?.score}**（${d.analysis?.regime}）— ${d.analysis?.summary}`,
       `- **市场广度**：上涨 ${d.breadth?.up} / 平盘 ${d.breadth?.flat} / 下跌 ${d.breadth?.down}（上涨占比 ${d.breadth?.up_ratio}%）`,
       `- **两市成交额**：当前 ${fmtYi(d.breadth?.total_turnover, false)}｜预计全天 ${fmtYi(fc.projected_turnover, false)}（${fc.label || "-"}）`,
-      `- **两市主力净流**：${fmtYi(d.flow?.summary?.main)}（超大单 ${fmtYi(d.flow?.summary?.super)}）`,
+      `- **两市主力净流**：${fmtYi(d.flow?.summary?.main)}${d.flow?.summary?.super != null ? `（超大单 ${fmtYi(d.flow.summary.super)}）` : "（备选汇总）"}`,
       `- **市场风格**：${d.analysis?.style?.label || "-"}`,
       ``,
       `## 二、核心指数表现`,
@@ -1334,7 +1364,7 @@
 
     if (REVIEW_API) {
       const targetIso = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : new Date().toISOString().slice(0, 10);
-      fetch(`${REVIEW_API}/api/notes/${targetIso}/append`, {
+      reviewFetch(`${REVIEW_API}/api/notes/${targetIso}/append`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ content: md, section_title: "盘中盯盘快照" }),
@@ -1418,7 +1448,7 @@
 
     // Only display signal & suggested price levels when win_rate > 90%
     if (!sig.alert_now) {
-      el.innerHTML = `<span class="badge badge-neutral" title="${tagLabel} ${indTip}">${trading ? "5m 监控中（>90%触发）" : "休市 · 暂停扫描"}</span>`;
+      el.innerHTML = `<span class="badge badge-neutral" title="${escapeHtml(tagLabel)} ${escapeHtml(indTip)}">${trading ? "5m 监控中（>90%触发）" : "休市 · 暂停扫描"}</span>`;
       return;
     }
 
@@ -1430,9 +1460,9 @@
     const reasonText = (sig.reasons || []).join("；") || indTip;
 
     el.innerHTML = `
-      <span class="t0-live-chip ${cls}" title="${reasonText} | ${indTip}">
-        <span>⚡ ${sig.action} ${sig.win_rate}%</span>
-        <span class="t0-zone">${zoneLabel} ${zonePrice}</span>
+      <span class="t0-live-chip ${cls}" title="${escapeHtml(reasonText)} | ${escapeHtml(indTip)}">
+        <span>⚡ ${escapeHtml(sig.action)} ${escapeHtml(sig.win_rate)}%</span>
+        <span class="t0-zone">${zoneLabel} ${escapeHtml(zonePrice)}</span>
       </span>
     `;
   }
@@ -1449,12 +1479,12 @@
         const isBuy = h.action_type === "buy";
         const cls = isBuy ? "buy" : "sell";
         const shortAct = isBuy ? "吸" : "抛";
-        const namePart = isIm ? "" : `${h.name} `;
-        const clickable = !isIm && h.code ? `data-code="${h.code}"` : "";
+        const namePart = isIm ? "" : `${escapeHtml(h.name)} `;
+        const clickable = !isIm && h.code ? `data-code="${escapeHtml(h.code)}"` : "";
         const activeMark = !isIm && h.code === state.selectedStock ? " style=\"box-shadow:0 0 0 1px #60a5fa;\"" : "";
         return `
-          <span class="t0-hist-chip ${cls}" ${clickable}${activeMark} title="${h.time} ${h.name} ${h.action}(${h.win_rate}%) · 触发价 ${Number(h.price || 0).toFixed(2)} · ${h.advice_text || ""}">
-            <strong>${h.time.slice(0, 5)}</strong> ${namePart}${shortAct}${h.win_rate}% <strong>${Number(h.price || 0).toFixed(2)}</strong>
+          <span class="t0-hist-chip ${cls}" ${clickable}${activeMark} title="${escapeHtml(h.time)} ${escapeHtml(h.name)} ${escapeHtml(h.action)}(${escapeHtml(h.win_rate)}%) · 触发价 ${Number(h.price || 0).toFixed(2)} · ${escapeHtml(h.advice_text || "")}">
+            <strong>${escapeHtml((h.time || "").slice(0, 5))}</strong> ${namePart}${shortAct}${escapeHtml(h.win_rate)}% <strong>${Number(h.price || 0).toFixed(2)}</strong>
           </span>
         `;
       })
@@ -1520,7 +1550,7 @@
     state.inFlight.t0 = true;
     try {
       const wlStr = state.watchlist.join(",");
-      const res = await fetch(
+      const res = await localFetch(
         `/api/t0/scan?stock_code=${encodeURIComponent(state.selectedStock)}&watchlist=${encodeURIComponent(wlStr)}&record_history=${recordHistory}`
       );
       if (!res.ok) throw new Error("5m高抛低吸扫描失败");
@@ -1535,16 +1565,17 @@
   }
 
   function escapeHtml(str) {
-    return String(str || "")
+    return String(str ?? "")
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   async function submitNewsFeedback(nid, label) {
     try {
-      const r = await fetch("/api/learning/feedback", {
+      const r = await localFetch("/api/learning/feedback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ kind: "news", sample_id: nid, human_label: label }),
@@ -1606,7 +1637,7 @@
     state.inFlight.news = true;
     const trackEl = document.getElementById("newsTickerTrack");
     try {
-      const res = await fetch(`/api/news?limit=18&important_only=${state.newsImportantOnly}`);
+      const res = await localFetch(`/api/news?limit=18&important_only=${state.newsImportantOnly}`);
       if (!res.ok) throw new Error("快讯拉取失败");
       const data = await res.json();
       renderAiStatus(data.ai_status, data.laya_status);
@@ -1736,7 +1767,7 @@
           fetchNews();
         }
         scheduleNews();
-      }, jitterMs(40000));
+      }, jitterMs(60000));
     };
     scheduleNews();
 
@@ -1746,7 +1777,7 @@
           runT0Scan(false, false);
         }
         scheduleT0();
-      }, jitterMs(35000));
+      }, jitterMs(45000));
     };
     scheduleT0();
 
@@ -1790,7 +1821,7 @@
           b.classList.toggle("active", b === btn)
         );
         document.getElementById("activeChannelLabel").textContent = "正在切换通道...";
-        await fetch("/api/channels/mode", {
+        await localFetch("/api/channels/mode", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode }),
@@ -1804,7 +1835,7 @@
       btn.textContent = "探测中...";
       btn.disabled = true;
       try {
-        const res = await fetch("/api/channels/probe", { method: "POST" });
+        const res = await localFetch("/api/channels/probe", { method: "POST" });
         const status = await res.json();
         renderChannels(status);
       } finally {
@@ -1957,7 +1988,7 @@
       }
       state.searchTimer = setTimeout(async () => {
         try {
-          const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+          const res = await localFetch(`/api/search?q=${encodeURIComponent(q)}`);
           const data = await res.json();
           const items = data.items || [];
           if (!items.length) {
@@ -1967,9 +1998,9 @@
           wlSuggest.innerHTML = items
             .map(
               (it) => `
-            <div class="suggest-item" data-code="${it.code}" data-name="${it.name}">
-              <span><strong>${it.name}</strong> <span class="muted">${it.code}</span></span>
-              <span class="badge badge-neutral">${it.kind}</span>
+            <div class="suggest-item" data-code="${escapeHtml(it.code)}" data-name="${escapeHtml(it.name)}">
+              <span><strong>${escapeHtml(it.name)}</strong> <span class="muted">${escapeHtml(it.code)}</span></span>
+              <span class="badge badge-neutral">${escapeHtml(it.kind)}</span>
             </div>
           `
             )
@@ -1995,7 +2026,7 @@
       // Fallback: if user typed Chinese/pinyin and pressed Enter directly, pick first search match
       if (raw) {
         try {
-          const res = await fetch(`/api/search?q=${encodeURIComponent(raw)}`);
+          const res = await localFetch(`/api/search?q=${encodeURIComponent(raw)}`);
           const data = await res.json();
           if (data.items && data.items.length) {
             addStockCode(data.items[0].code, data.items[0].name);
@@ -2009,6 +2040,12 @@
 
   window.addEventListener("message", (e) => {
     const msg = e.data || {};
+    if (msg.type === "set-review-token" && typeof msg.token === "string" && msg.token) {
+      if (!REVIEW_API || e.origin === REVIEW_API) {
+        REVIEW_TOKEN = msg.token;
+      }
+      return;
+    }
     if (msg.type === "focus-stock" && /^\d{6}$/.test(String(msg.code || ""))) {
       if (msg.name) state.watchlistMap[msg.code] = msg.name;
       selectStockTarget(String(msg.code), true);

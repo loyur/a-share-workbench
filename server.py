@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import datetime
+import hmac
+import html as html_lib
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -23,9 +26,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -40,6 +43,7 @@ from common import (
     WATCHLIST_PATH,
     WEB_DIR,
     FileRunLock,
+    atomic_write_text,
     build_ai_review_prompt,
     check_data_integrity,
     get_recommended_workbench_tab,
@@ -60,10 +64,34 @@ from ai_review import generate_full_review
 import render_report
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$")
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+
+
+def _extract_host_name(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[: end + 1] if end != -1 else h
+    return h.split(":", 1)[0]
+
+
+def _inject_token_meta(html_path: Path, token: str) -> HTMLResponse:
+    text = html_path.read_text(encoding="utf-8")
+    meta = f'<meta name="ashare-token" content="{html_lib.escape(token, quote=True)}" />'
+    if "</head>" in text:
+        text = text.replace("</head>", f"  {meta}\n</head>", 1)
+    else:
+        text = meta + "\n" + text
+    return HTMLResponse(content=text, headers={"Cache-Control": "no-store"})
 
 JOBS_LOCK = threading.Lock()
 JOBS: dict[str, dict[str, Any]] = {}
 ACTIVE_SYNC_JOB_ID: str | None = None
+ACTIVE_TASK_JOB_ID: str | None = None
+_NOTES_LOCK = threading.Lock()
 
 _SERVER_CACHE_LOCK = threading.Lock()
 _STOCK_BASIC_CACHE: dict[str, tuple[tuple[bool, int, int], dict[str, Any]]] = {}
@@ -85,11 +113,86 @@ def _prune_jobs(max_finished: int = 50) -> None:
     """在 JOBS_LOCK 持有期间调用：清理超出上限的已完成任务，防止长期运行内存增长"""
     finished_ids = [
         jid for jid, j in JOBS.items()
-        if jid != ACTIVE_SYNC_JOB_ID and j.get("status") in ("done", "error")
+        if jid not in (ACTIVE_SYNC_JOB_ID, ACTIVE_TASK_JOB_ID) and j.get("status") in ("done", "error")
     ]
     if len(finished_ids) > max_finished:
         for old_id in finished_ids[: len(finished_ids) - max_finished]:
             JOBS.pop(old_id, None)
+
+
+def _resolve_step_timeout(cmd: list[str]) -> float:
+    """根据子进程脚本类型计算超时秒数（支持环境变量覆盖）"""
+    joined = " ".join(cmd)
+    if "--backfill-days" in cmd:
+        default_s = 600.0
+        env_key = "ASHARE_FETCH_BACKFILL_TIMEOUT_SEC"
+    elif "fetch_data.py" in joined:
+        default_s = 240.0
+        env_key = "ASHARE_FETCH_TIMEOUT_SEC"
+    elif "ai_review.py" in joined or "watchlist_ai.py" in joined:
+        default_s = 240.0
+        env_key = "ASHARE_AI_STEP_TIMEOUT_SEC"
+    elif "render_report.py" in joined:
+        default_s = 120.0
+        env_key = "ASHARE_RENDER_TIMEOUT_SEC"
+    else:
+        default_s = 240.0
+        env_key = "ASHARE_STEP_TIMEOUT_SEC"
+    try:
+        return max(10.0, float(os.environ.get(env_key, default_s)))
+    except Exception:
+        return default_s
+
+
+def _run_subprocess_with_timeout(
+    cmd: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout_sec: float,
+    append_log: Callable[[str], None],
+) -> int:
+    """执行子进程并流式读取日志，超时后强制终止进程"""
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creation_flags,
+        env=env,
+    )
+
+    def _drain_stdout() -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for raw in proc.stdout:
+                append_log(raw.rstrip("\r\n"))
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+    try:
+        rc = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        append_log(f"TIMEOUT: 命令超过 {int(timeout_sec)}s，已强制终止: {' '.join(cmd)}")
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        reader.join(timeout=2.0)
+        raise TimeoutError(f"命令超时（>{int(timeout_sec)}s）: {' '.join(cmd)}")
+    reader.join(timeout=2.0)
+    return int(rc)
 
 
 def _validate_date(date_iso: str) -> str:
@@ -256,6 +359,10 @@ class IntradayProcessManager:
         self._proc: subprocess.Popen | None = None
         self._port: int = 8787
         self._managed: bool = False
+        self._shared_token: str = ""
+
+    def set_shared_token(self, token: str) -> None:
+        self._shared_token = token or ""
 
     def is_available(self) -> bool:
         return (INTRADAY_DIR / "app" / "main.py").exists()
@@ -314,6 +421,8 @@ class IntradayProcessManager:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
+            if self._shared_token:
+                env["ASHARE_LOCAL_TOKEN"] = self._shared_token
             self._proc = subprocess.Popen(
                 [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
                 cwd=str(INTRADAY_DIR),
@@ -389,6 +498,7 @@ def _run_job_thread(
     force: bool,
     ai_mode: str = "full",
 ) -> None:
+    global ACTIVE_TASK_JOB_ID
     date_compact = date_iso.replace("-", "")
     py = sys.executable
     cmds: list[list[str]] = []
@@ -412,7 +522,8 @@ def _run_job_thread(
 
     def append_log(line: str) -> None:
         with JOBS_LOCK:
-            JOBS[job_id]["logs"].append(line)
+            if job_id in JOBS:
+                JOBS[job_id]["logs"].append(line)
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
@@ -420,31 +531,30 @@ def _run_job_thread(
     try:
         for cmd in cmds:
             append_log(f"$ {' '.join(cmd)}")
-            proc = subprocess.Popen(
+            rc = _run_subprocess_with_timeout(
                 cmd,
                 cwd=str(BASE_DIR),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 env=env,
+                timeout_sec=_resolve_step_timeout(cmd),
+                append_log=append_log,
             )
-            assert proc.stdout is not None
-            for raw in proc.stdout:
-                append_log(raw.rstrip("\r\n"))
-            rc = proc.wait()
             if rc != 0:
                 raise RuntimeError(f"命令退出码 {rc}: {' '.join(cmd)}")
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "done"
             JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            JOBS[job_id]["finished_mono"] = time.monotonic()
     except Exception as exc:
         append_log(f"ERROR: {exc}")
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "error"
             JOBS[job_id]["error"] = str(exc)
             JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            JOBS[job_id]["finished_mono"] = time.monotonic()
+    finally:
+        with JOBS_LOCK:
+            if ACTIVE_TASK_JOB_ID == job_id:
+                ACTIVE_TASK_JOB_ID = None
 
 
 def _build_sync_missing_plan(
@@ -554,20 +664,18 @@ def _run_batch_sync_thread(
             for phase_label, cmd in steps:
                 set_progress(idx, d_iso, phase_label, ok_cnt, fail_cnt)
                 append_log(f"$ {' '.join(cmd)}")
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(BASE_DIR),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=env,
-                )
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    append_log(raw.rstrip("\r\n"))
-                rc = proc.wait()
+                try:
+                    rc = _run_subprocess_with_timeout(
+                        cmd,
+                        cwd=str(BASE_DIR),
+                        env=env,
+                        timeout_sec=_resolve_step_timeout(cmd),
+                        append_log=append_log,
+                    )
+                except TimeoutError as exc:
+                    day_ok = False
+                    append_log(f"WARN: {d_iso} {exc}，继续处理后续日期")
+                    break
                 if rc != 0:
                     day_ok = False
                     append_log(f"WARN: {d_iso} 命令退出码 {rc}，继续处理后续日期")
@@ -591,12 +699,14 @@ def _run_batch_sync_thread(
             if ok_cnt == 0 and fail_cnt > 0:
                 JOBS[job_id]["error"] = f"全部 {fail_cnt} 天处理失败"
             JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            JOBS[job_id]["finished_mono"] = time.monotonic()
     except Exception as exc:
         append_log(f"ERROR: {exc}")
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "error"
             JOBS[job_id]["error"] = str(exc)
             JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+            JOBS[job_id]["finished_mono"] = time.monotonic()
     finally:
         with JOBS_LOCK:
             if ACTIVE_SYNC_JOB_ID == job_id:
@@ -623,6 +733,16 @@ def _start_sync_missing_job(
                     "already_running": True,
                     "total": (existing.get("progress") or {}).get("total", len(existing.get("dates") or [])),
                     "dates": list(existing.get("dates") or []),
+                }
+        if ACTIVE_TASK_JOB_ID and ACTIVE_TASK_JOB_ID in JOBS:
+            existing_t = JOBS[ACTIVE_TASK_JOB_ID]
+            if existing_t.get("status") == "running":
+                return {
+                    "job_id": ACTIVE_TASK_JOB_ID,
+                    "status": "running",
+                    "already_running": True,
+                    "total": 1,
+                    "dates": [existing_t.get("date_iso")] if existing_t.get("date_iso") else [],
                 }
 
     plan = _build_sync_missing_plan(req, after_close_hour=after_close_hour, after_close_minute=after_close_minute)
@@ -745,11 +865,16 @@ class AutoSyncScheduler:
             if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
                 self.last_result = "后台补齐任务运行中"
                 return {"status": "running", "job_id": ACTIVE_SYNC_JOB_ID, "already_running": True}
-            # 检查最近一次失败冷却（10 分钟）
+            # 检查最近一次失败冷却（10 分钟，从任务实际结束时间起算）
             if self._last_fail_job_id and self._last_fail_job_id in JOBS:
-                if JOBS[self._last_fail_job_id].get("status") == "error" and (time.monotonic() - self._last_fail_ts < 600.0):
-                    self.last_result = "上次补齐失败，冷却中（10分钟后重试）"
-                    return {"status": "cooldown"}
+                last_job = JOBS[self._last_fail_job_id]
+                if last_job.get("status") == "error":
+                    end_mono = last_job.get("finished_mono")
+                    if end_mono is None:
+                        end_mono = self._last_fail_ts
+                    if time.monotonic() - float(end_mono) < 600.0:
+                        self.last_result = "上次补齐失败，冷却中（10分钟后重试）"
+                        return {"status": "cooldown"}
 
         req = SyncMissingIn(
             ai_mode=str(cfg.get("ai_mode") or "full"),
@@ -768,7 +893,7 @@ class AutoSyncScheduler:
         else:
             self.last_result = f"已自动启动补齐 {res.get('total', 0)} 天"
             self._last_fail_job_id = res.get("job_id")
-            self._last_fail_ts = time.monotonic()
+            self._last_fail_ts = 0.0
         return res
 
     def status(self) -> dict[str, Any]:
@@ -802,18 +927,43 @@ class AutoSyncScheduler:
 auto_sync_mgr = AutoSyncScheduler()
 
 
-def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bool = False) -> FastAPI:
+def create_app(
+    on_focus: Callable[..., None] | None = None,
+    enable_auto_sync: bool = False,
+    api_token: str | None = None,
+) -> FastAPI:
     app = FastAPI(title="A股全天候工作台 API", version="2.1.0")
+    token = (api_token or os.environ.get("ASHARE_LOCAL_TOKEN") or "").strip() or secrets.token_urlsafe(24)
+    app.state.api_token = token
     app.state.on_focus = on_focus
+    intraday_mgr.set_shared_token(token)
     if enable_auto_sync and os.environ.get("ASHARE_DISABLE_AUTO_SYNC") != "1":
         auto_sync_mgr.start()
+
+    @app.middleware("http")
+    async def _local_security_middleware(request: Request, call_next):
+        host = _extract_host_name(request.headers.get("host", ""))
+        if host and host not in _ALLOWED_HOSTS:
+            return JSONResponse({"detail": "禁止访问非本地 Host"}, status_code=403)
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and not _LOCAL_ORIGIN_RE.match(origin):
+            return JSONResponse({"detail": "禁止非本地 Origin 跨域请求"}, status_code=403)
+
+        path = request.url.path
+        if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/health":
+            provided = (request.headers.get("x-local-token") or "").strip()
+            if not provided and path.endswith("/stream"):
+                provided = (request.query_params.get("token") or "").strip()
+            if not provided or not hmac.compare_digest(provided, app.state.api_token):
+                return JSONResponse({"detail": "无效的本地访问令牌"}, status_code=403)
+        return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Local-Token"],
     )
 
     if WEB_DIR.exists():
@@ -823,18 +973,18 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
     def index():
         shell = WEB_DIR / "shell.html"
         if shell.exists():
-            return FileResponse(str(shell))
+            return _inject_token_meta(shell, app.state.api_token)
         idx = WEB_DIR / "index.html"
         if not idx.exists():
             return JSONResponse({"error": "web/index.html 未找到"}, status_code=404)
-        return FileResponse(str(idx))
+        return _inject_token_meta(idx, app.state.api_token)
 
     @app.get("/review")
     def review_page():
         idx = WEB_DIR / "index.html"
         if not idx.exists():
             return JSONResponse({"error": "web/index.html 未找到"}, status_code=404)
-        return FileResponse(str(idx))
+        return _inject_token_meta(idx, app.state.api_token)
 
     @app.get("/api/workbench/status")
     def workbench_status():
@@ -1121,25 +1271,26 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
     @app.put("/api/notes/{date_iso}")
     def save_note(date_iso: str, body: NoteUpdateIn):
         _validate_date(date_iso)
-        NOTES_DIR.mkdir(parents=True, exist_ok=True)
         p = NOTES_DIR / f"{date_iso}.md"
-        p.write_text(body.content, encoding="utf-8")
+        with _NOTES_LOCK:
+            atomic_write_text(p, body.content, encoding="utf-8")
         return {"ok": True, "date_iso": date_iso}
 
     @app.post("/api/notes/{date_iso}/append")
     def append_note(date_iso: str, body: NoteAppendIn):
         _validate_date(date_iso)
-        NOTES_DIR.mkdir(parents=True, exist_ok=True)
         p = NOTES_DIR / f"{date_iso}.md"
-        existing = p.read_text(encoding="utf-8").rstrip() if p.exists() else ""
-        ts = datetime.datetime.now().strftime("%H:%M:%S")
-        block = f"\n\n---\n<!-- {body.section_title} @ {ts} -->\n{body.content.strip()}\n"
-        new_content = (existing + block).lstrip("\n")
-        p.write_text(new_content, encoding="utf-8")
+        with _NOTES_LOCK:
+            existing = p.read_text(encoding="utf-8").rstrip() if p.exists() else ""
+            ts = datetime.datetime.now().strftime("%H:%M:%S")
+            block = f"\n\n---\n<!-- {body.section_title} @ {ts} -->\n{body.content.strip()}\n"
+            new_content = (existing + block).lstrip("\n")
+            atomic_write_text(p, new_content, encoding="utf-8")
         return {"ok": True, "date_iso": date_iso, "content": new_content}
 
     @app.post("/api/tasks/run")
     def run_task(body: TaskRunIn):
+        global ACTIVE_TASK_JOB_ID
         date_iso = body.date or datetime.datetime.now().strftime("%Y-%m-%d")
         _validate_date(date_iso)
         if body.mode not in ("fetch_and_render", "backfill_20d", "render_only", "ai_only"):
@@ -1148,15 +1299,33 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
         ai_mode = _resolve_ai_mode(body.ai_mode, body.run_watchlist_ai)
         job_id = uuid.uuid4().hex[:10]
         with JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
+                raise HTTPException(status_code=409, detail="后台批量补齐任务正在运行中，请等待其完成")
+            if ACTIVE_TASK_JOB_ID and ACTIVE_TASK_JOB_ID in JOBS:
+                running_job = JOBS[ACTIVE_TASK_JOB_ID]
+                if running_job.get("status") == "running":
+                    same_params = (
+                        running_job.get("date_iso") == date_iso
+                        and running_job.get("mode") == body.mode
+                        and bool(running_job.get("force")) == bool(body.force)
+                        and running_job.get("ai_mode") == ai_mode
+                    )
+                    if same_params:
+                        return {"job_id": ACTIVE_TASK_JOB_ID, "status": "running", "already_running": True}
+                    raise HTTPException(status_code=409, detail="已有单日任务正在运行中，请等待其完成")
             _prune_jobs()
+            ACTIVE_TASK_JOB_ID = job_id
             JOBS[job_id] = {
                 "job_id": job_id,
                 "date_iso": date_iso,
                 "mode": body.mode,
+                "force": bool(body.force),
+                "ai_mode": ai_mode,
                 "status": "running",
                 "logs": [],
                 "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
                 "finished_at": None,
+                "finished_mono": None,
                 "error": None,
             }
         t = threading.Thread(
@@ -1165,7 +1334,7 @@ def create_app(on_focus: Callable[..., None] | None = None, enable_auto_sync: bo
             daemon=True,
         )
         t.start()
-        return {"job_id": job_id, "status": "running"}
+        return {"job_id": job_id, "status": "running", "already_running": False}
 
     @app.post("/api/tasks/sync-missing")
     def sync_missing_tasks(body: SyncMissingIn | None = None):

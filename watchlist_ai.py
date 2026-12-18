@@ -27,24 +27,14 @@ from typing import Any
 
 import httpx
 
-from common import BASE_DIR, CONFIG_PATH, DATA_DIR, FileRunLock
+from common import BASE_DIR, CONFIG_PATH, DATA_DIR, FileRunLock, atomic_write_json
+import llm_client
 import render_report
 
-VALID_PROVIDERS = ("auto", "gemini", "openai", "ollama", "rule")
+VALID_PROVIDERS = llm_client.VALID_PROVIDERS
 DEFAULT_TREND_PROB: dict[str, int] = {"up": 35, "sideways": 40, "down": 25}
 
-DEFAULT_AI_CONFIG: dict[str, Any] = {
-    "provider": "auto",
-    "gemini_api_key": "",
-    "gemini_model": "gemini-2.5-flash",
-    "gemini_base_url": "https://generativelanguage.googleapis.com",
-    "openai_api_key": "",
-    "openai_base_url": "https://api.openai.com/v1",
-    "openai_model": "gpt-4o-mini",
-    "ollama_base_url": "http://127.0.0.1:11434",
-    "ollama_model": "",
-    "timeout_sec": 45,
-}
+DEFAULT_AI_CONFIG: dict[str, Any] = dict(llm_client.DEFAULT_AI_CONFIG)
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
@@ -68,31 +58,7 @@ def _mask_secret(secret: str) -> str:
 
 def load_ai_config() -> dict[str, Any]:
     """读取 config.json 的 ai_review 节并与环境变量合并（config 显式非空优先）"""
-    root_cfg = _read_json_safe(CONFIG_PATH)
-    raw = root_cfg.get("ai_review")
-    ai_cfg = dict(DEFAULT_AI_CONFIG)
-    if isinstance(raw, dict):
-        for k, v in raw.items():
-            if v is not None and v != "":
-                ai_cfg[k] = v
-
-    # 环境变量回退
-    if not ai_cfg.get("gemini_api_key"):
-        ai_cfg["gemini_api_key"] = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not ai_cfg.get("openai_api_key"):
-        ai_cfg["openai_api_key"] = os.environ.get("OPENAI_API_KEY", "").strip()
-    if not (isinstance(raw, dict) and raw.get("openai_base_url")) and os.environ.get("OPENAI_BASE_URL"):
-        ai_cfg["openai_base_url"] = os.environ["OPENAI_BASE_URL"].strip()
-    if not (isinstance(raw, dict) and raw.get("ollama_base_url")) and os.environ.get("OLLAMA_BASE_URL"):
-        ai_cfg["ollama_base_url"] = os.environ["OLLAMA_BASE_URL"].strip()
-
-    prov = str(ai_cfg.get("provider") or "auto").strip().lower()
-    ai_cfg["provider"] = prov if prov in VALID_PROVIDERS else "auto"
-    try:
-        ai_cfg["timeout_sec"] = max(10, min(180, int(ai_cfg.get("timeout_sec") or 45)))
-    except Exception:
-        ai_cfg["timeout_sec"] = 45
-    return ai_cfg
+    return llm_client.load_ai_config((CONFIG_PATH,), default_timeout=45)
 
 
 def save_ai_config(patch: dict[str, Any]) -> dict[str, Any]:
@@ -138,8 +104,7 @@ def save_ai_config(patch: dict[str, Any]) -> dict[str, Any]:
                     current[key] = str(val).strip()
 
         root_cfg["ai_review"] = current
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(root_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(CONFIG_PATH, root_cfg)
     with _OLLAMA_CACHE_LOCK:
         _OLLAMA_PROBE_CACHE.clear()
     return get_ai_engine_status(probe_local=True)
@@ -263,18 +228,7 @@ def get_ai_engine_status(probe_local: bool = True) -> dict[str, Any]:
 
 def _extract_json_payload(text: str) -> Any:
     """从模型输出中提取合法 JSON（兼容 <think> 标签和 Markdown 代码围栏）"""
-    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
-    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.S | re.I)
-    if fence:
-        cleaned = fence.group(1).strip()
-    try:
-        return json.loads(cleaned)
-    except Exception:
-        pass
-    m = re.search(r"(\{.*\}|\[.*\])", cleaned, flags=re.S)
-    if not m:
-        raise ValueError("模型输出中未找到合法 JSON")
-    return json.loads(m.group(1))
+    return llm_client.extract_json_payload(text)
 
 
 def _call_gemini(
@@ -283,32 +237,14 @@ def _call_gemini(
     user_prompt: str,
     timeout_override: float | None = None,
 ) -> tuple[str, str]:
-    api_key = str(cfg.get("gemini_api_key") or "").strip()
-    if not api_key:
-        raise RuntimeError("未配置 Gemini API Key")
-    model = str(cfg.get("gemini_model") or "gemini-2.5-flash").strip()
-    base = str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com").rstrip("/")
-    url = f"{base}/v1beta/models/{model}:generateContent"
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {
-            "temperature": 0.25,
-            "responseMimeType": "application/json",
-        },
-    }
-    timeout = float(timeout_override or cfg.get("timeout_sec") or 45)
+    url, headers, payload, model = llm_client.build_gemini_request(
+        cfg, system_prompt, user_prompt, temperature=0.25
+    )
+    timeout = llm_client.resolve_timeout(cfg, timeout_override, default_sec=45.0)
     client = _get_http_client()
-    resp = client.post(url, params={"key": api_key}, json=payload, timeout=timeout)
+    resp = client.post(url, headers=headers, json=payload, timeout=timeout)
     resp.raise_for_status()
-    data = resp.json()
-    cands = data.get("candidates") or []
-    if not cands:
-        raise RuntimeError(f"Gemini 未返回有效候选内容: {str(data)[:180]}")
-    parts = (cands[0].get("content") or {}).get("parts") or []
-    text = "".join(str(p.get("text") or "") for p in parts).strip()
-    if not text:
-        raise RuntimeError("Gemini 返回文本为空")
+    text = llm_client.parse_gemini_response(resp.json())
     return text, f"Gemini ({model})"
 
 
@@ -318,33 +254,17 @@ def _call_openai_compat(
     user_prompt: str,
     timeout_override: float | None = None,
 ) -> tuple[str, str]:
-    api_key = str(cfg.get("openai_api_key") or "").strip()
-    if not api_key:
-        raise RuntimeError("未配置 OpenAI 兼容 API Key")
-    model = str(cfg.get("openai_model") or "gpt-4o-mini").strip()
-    base = str(cfg.get("openai_base_url") or "https://api.openai.com/v1").rstrip("/")
-    url = f"{base}/chat/completions"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body: dict[str, Any] = {
-        "model": model,
-        "temperature": 0.25,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "response_format": {"type": "json_object"},
-    }
-    timeout = float(timeout_override or cfg.get("timeout_sec") or 45)
+    url, headers, body, model = llm_client.build_openai_request(
+        cfg, system_prompt, user_prompt, temperature=0.25
+    )
+    timeout = llm_client.resolve_timeout(cfg, timeout_override, default_sec=45.0)
     client = _get_http_client()
     resp = client.post(url, headers=headers, json=body, timeout=timeout)
     if resp.status_code == 400 and "response_format" in resp.text:
         body.pop("response_format", None)
         resp = client.post(url, headers=headers, json=body, timeout=timeout)
     resp.raise_for_status()
-    data = resp.json()
-    text = str(data["choices"][0]["message"]["content"] or "").strip()
-    if not text:
-        raise RuntimeError("OpenAI 兼容接口返回为空")
+    text = llm_client.parse_openai_response(resp.json())
     return text, f"OpenAI兼容 ({model})"
 
 
@@ -362,21 +282,14 @@ def _call_ollama(
     if not model:
         raise RuntimeError("本地模型服务未发现可用模型")
 
-    timeout = float(timeout_override or cfg.get("timeout_sec") or 45)
+    timeout = llm_client.resolve_timeout(cfg, timeout_override, default_sec=45.0)
     client = _get_http_client()
     if kind == "ollama":
         resp = client.post(
             f"{base}/api/chat",
-            json={
-                "model": model,
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0.2},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
+            json=llm_client.build_ollama_chat_payload(
+                model, system_prompt, user_prompt, temperature=0.2, json_format=True
+            ),
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -764,6 +677,29 @@ def _build_watchlist_prompts(date_iso: str, stocks: list[dict[str, Any]], market
     return system_prompt, user_prompt
 
 
+def _sanitize_support_resistance(
+    sup: float | None,
+    res: float | None,
+    stock: dict[str, Any],
+    fallback_item: dict[str, Any],
+) -> tuple[float | None, float | None]:
+    fb_sup = fallback_item.get("support_level")
+    fb_res = fallback_item.get("resistance_level")
+    close = _to_float_or_none(stock.get("close"))
+
+    if close is None or close <= 0:
+        return (sup if sup and sup > 0 else fb_sup), (res if res and res > 0 else fb_res)
+
+    if sup is None or sup <= 0 or not (close * 0.80 <= sup <= close * 1.02):
+        sup = fb_sup
+    if res is None or res <= 0 or not (close * 0.98 <= res <= close * 1.20):
+        res = fb_res
+    if sup is not None and res is not None and sup >= res:
+        sup = fb_sup
+        res = fb_res
+    return sup, res
+
+
 def _normalize_comment(
     raw_item: dict[str, Any] | None,
     stock: dict[str, Any],
@@ -773,12 +709,12 @@ def _normalize_comment(
 ) -> dict[str, Any]:
     raw = raw_item if isinstance(raw_item, dict) else {}
 
-    sup = _to_float_or_none(raw.get("support_level"))
-    res = _to_float_or_none(raw.get("resistance_level"))
-    if sup is None:
-        sup = fallback_item["support_level"]
-    if res is None:
-        res = fallback_item["resistance_level"]
+    sup, res = _sanitize_support_resistance(
+        _to_float_or_none(raw.get("support_level")),
+        _to_float_or_none(raw.get("resistance_level")),
+        stock,
+        fallback_item,
+    )
 
     tech = str(raw.get("technical_analysis") or "").strip()
     if not tech:
@@ -912,8 +848,7 @@ def generate_watchlist_comments(
                 ordered_comments.append(item)
 
         ana_obj["watchlist_comments"] = ordered_comments
-        ana_path.parent.mkdir(parents=True, exist_ok=True)
-        ana_path.write_text(json.dumps(ana_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(ana_path, ana_obj)
 
     if rerender:
         render_report.render_date(date_iso, rebuild_archive=True)

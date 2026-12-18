@@ -28,7 +28,7 @@ if str(BASE_DIR) not in sys.path:
 import uvicorn
 import webview
 
-from common import ASSETS_DIR, DESKTOP_STATE_PATH
+from common import ASSETS_DIR, DESKTOP_STATE_PATH, atomic_write_json
 from server import auto_sync_mgr, create_app, intraday_mgr
 
 _LOG_FH = None
@@ -74,7 +74,8 @@ def _try_focus_existing(tab: str | None, date_iso: str | None, stock: str | None
                 return False
         q = urllib.parse.urlencode({k: v for k, v in [("tab", tab), ("date", date_iso), ("stock", stock)] if v})
         suffix = f"?{q}" if q else ""
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/focus{suffix}", data=b"", method="POST")
+        headers = {"X-Local-Token": str(st.get("token") or "")}
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/focus{suffix}", data=b"", headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=2.0) as r2:
             return r2.status == 200
     except Exception:
@@ -126,9 +127,11 @@ def main():
     q = urllib.parse.urlencode({k: v for k, v in [("tab", args.tab), ("date", args.date), ("stock", args.stock)] if v})
     url = f"http://127.0.0.1:{port}/" + (f"?{q}" if q else "")
 
-    DESKTOP_STATE_PATH.write_text(
-        json.dumps({"pid": os.getpid(), "port": port, "url": url}, ensure_ascii=False),
-        encoding="utf-8",
+    atomic_write_json(
+        DESKTOP_STATE_PATH,
+        {"pid": os.getpid(), "port": port, "url": url, "token": app.state.api_token},
+        indent=None,
+        trailing_newline=False,
     )
 
     win = webview.create_window(

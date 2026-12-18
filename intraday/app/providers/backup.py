@@ -410,13 +410,14 @@ class TencentSinaBackupProvider(BaseMarketProvider):
         return {
             "summary": {
                 "main": round(total_net, 2),
-                "super": round(total_net * 0.58, 2),
-                "large": round(total_net * 0.42, 2),
-                "medium": round(-total_net * 0.35, 2),
-                "small": round(-total_net * 0.65, 2),
+                "super": None,
+                "large": None,
+                "medium": None,
+                "small": None,
+                "breakdown_available": False,
                 "recent_15m_delta": 0.0,
                 "has_intraday_series": False,
-                "note": "备选通道汇总新浪全行业当日主力净流入（分时主力曲线仅主通道支持）",
+                "note": "备选通道仅汇总新浪全行业当日主力净流入，无真实超大/大/中/小单分档数据",
             },
             "series": [],
         }

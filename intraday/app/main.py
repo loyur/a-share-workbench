@@ -3,12 +3,17 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime
+import hmac
+import html as html_lib
+import os
 from pathlib import Path
+import re
+import secrets
 from typing import Any, Dict, List
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -22,7 +27,12 @@ from app.analytics.sentiment import (
     compute_turnover_forecast,
     get_trading_session_status,
 )
-from app.analytics.training_store import TrainingStore, build_market_state_text
+from app.analytics.training_store import (
+    TrainingStore,
+    build_market_state_text,
+    format_news_prompt,
+    format_trend_prompt,
+)
 from app.providers.base import INDEX_MAP
 from app.providers.futures import FuturesAndKLineProvider
 from app.providers.manager import DualChannelManager, RouteMode
@@ -33,7 +43,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
 manager = DualChannelManager(cooldown_seconds=180, fail_threshold=2)
-news_provider = BreakingNewsProvider(fuyao_provider=manager.primary)
+news_provider = BreakingNewsProvider(fuyao_provider=manager.primary, channel_manager=manager)
 futures_provider = FuturesAndKLineProvider()
 ai_engine = LocalAIEngine()
 laya_client = LayaClient()
@@ -50,7 +60,7 @@ async def _get_current_sh_price() -> float:
             "回填上证点位",
             lambda p: p.fetch_indices_and_breadth(),
             cache_key="indices",
-            ttl=6.0,
+            ttl=15.0,
             prefer="backup",
         )
         for item in idx_breadth.get("indices", []):
@@ -70,7 +80,7 @@ async def _auto_backfill_loop() -> None:
             if session["code"] == "trading":
                 sh_price = await _get_current_sh_price()
                 if sh_price > 0:
-                    training_store.backfill_outcomes(sh_price, horizon_seconds=900)
+                    await asyncio.to_thread(training_store.backfill_outcomes, sh_price, 900)
         except asyncio.CancelledError:
             break
         except Exception:
@@ -81,11 +91,20 @@ async def _auto_backfill_loop() -> None:
 async def lifespan(_: FastAPI):
     await asyncio.gather(ai_engine.probe(), laya_client.probe())
     backfill_task = asyncio.create_task(_auto_backfill_loop())
-    yield
-    backfill_task.cancel()
-    await asyncio.gather(
-        manager.close(), news_provider.close(), futures_provider.close(), ai_engine.close(), laya_client.close()
-    )
+    trainer_task = asyncio.create_task(auto_trainer.scheduler_loop())
+    try:
+        yield
+    finally:
+        for task in (backfill_task, trainer_task):
+            task.cancel()
+        await asyncio.gather(backfill_task, trainer_task, return_exceptions=True)
+        await asyncio.gather(
+            manager.close(),
+            news_provider.close(),
+            futures_provider.close(),
+            ai_engine.close(),
+            laya_client.close(),
+        )
 
 
 app = FastAPI(
@@ -93,12 +112,45 @@ app = FastAPI(
     version="1.3.0",
     lifespan=lifespan,
 )
+app.state.api_token = os.environ.get("ASHARE_LOCAL_TOKEN", "").strip() or secrets.token_urlsafe(24)
+
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$")
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+
+
+def _extract_host_name(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[: end + 1] if end != -1 else h
+    return h.split(":", 1)[0]
+
+
+@app.middleware("http")
+async def _local_security_middleware(request: Request, call_next):
+    host = _extract_host_name(request.headers.get("host", ""))
+    if host and host not in _ALLOWED_HOSTS:
+        return JSONResponse({"detail": "禁止访问非本地 Host"}, status_code=403)
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not _LOCAL_ORIGIN_RE.match(origin):
+        return JSONResponse({"detail": "禁止非本地 Origin 跨域请求"}, status_code=403)
+
+    path = request.url.path
+    if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/channels/status":
+        provided = (request.headers.get("x-local-token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, app.state.api_token):
+            return JSONResponse({"detail": "无效的本地访问令牌"}, status_code=403)
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Local-Token"],
 )
 
 
@@ -136,7 +188,7 @@ async def _get_yesterday_volume_cached() -> float:
         return 0.0
 
 
-async def _fetch_stock_ticks_safe(stock_code: str, ttl: float = 20.0) -> Dict[str, Any]:
+async def _fetch_stock_ticks_safe(stock_code: str, ttl: float = 20.0, force: bool = False) -> Dict[str, Any]:
     """Fetch 3-second tick details from Tencent Finance (zero Eastmoney dependency)."""
     try:
         ticks_data, _ = await manager.execute(
@@ -145,6 +197,7 @@ async def _fetch_stock_ticks_safe(stock_code: str, ttl: float = 20.0) -> Dict[st
             cache_key=f"ticks:{stock_code}",
             ttl=ttl,
             prefer="backup",
+            force=force,
         )
         if ticks_data and ticks_data.get("ticks"):
             ticks_data.setdefault("source", "tencent")
@@ -197,10 +250,10 @@ async def get_dashboard(
     sector_limit: int = Query(10, ge=5, le=20),
     force: bool = Query(False, description="是否跳过短缓存强制拉取最新数据"),
 ) -> Dict[str, Any]:
-    ttl_fast = 0.0 if force else 6.0
-    ttl_etf = 0.0 if force else 12.0
-    ttl_slow = 0.0 if force else 23.0
-    ttl_micro = 0.0 if force else 20.0
+    ttl_fast = 12.0
+    ttl_etf = 25.0
+    ttl_slow = 45.0
+    ttl_micro = 30.0
     safe_idx = index_code if index_code in INDEX_MAP else "000001"
     try:
         (
@@ -214,14 +267,14 @@ async def get_dashboard(
             (concept, ch_con),
             yest_vol,
         ) = await asyncio.gather(
-            manager.execute("指数与涨跌停", lambda p: p.fetch_indices_and_breadth(), cache_key="indices", ttl=ttl_fast, prefer="primary"),
-            manager.execute("八大宽基ETF", lambda p: p.fetch_top_etfs(8), cache_key="top_etfs", ttl=ttl_etf, prefer="backup"),
+            manager.execute("指数与涨跌停", lambda p: p.fetch_indices_and_breadth(), cache_key="indices", ttl=ttl_fast, prefer="primary", force=force),
+            manager.execute("八大宽基ETF", lambda p: p.fetch_top_etfs(8), cache_key="top_etfs", ttl=ttl_etf, prefer="backup", force=force),
             futures_provider.fetch_im_intraday_trend(force=force),
-            manager.execute("两市主力流", lambda p: p.fetch_market_flow(), cache_key="flow", ttl=ttl_slow, prefer="backup"),
-            manager.execute("个股分时", lambda p: p.fetch_intraday_trend(stock_code), cache_key=f"trend:{stock_code}", ttl=ttl_fast, prefer="backup"),
-            _fetch_stock_ticks_safe(stock_code, ttl=ttl_micro),
-            manager.execute("行业资金", lambda p: p.fetch_sector_flows("industry", sector_limit), cache_key=f"ind:{sector_limit}", ttl=ttl_slow, prefer="backup"),
-            manager.execute("概念资金", lambda p: p.fetch_sector_flows("concept", sector_limit), cache_key=f"con:{sector_limit}", ttl=ttl_slow, prefer="backup"),
+            manager.execute("两市主力流", lambda p: p.fetch_market_flow(), cache_key="flow", ttl=ttl_slow, prefer="backup", force=force),
+            manager.execute("个股分时", lambda p: p.fetch_intraday_trend(stock_code), cache_key=f"trend:{stock_code}", ttl=ttl_fast, prefer="backup", force=force),
+            _fetch_stock_ticks_safe(stock_code, ttl=ttl_micro, force=force),
+            manager.execute("行业资金", lambda p: p.fetch_sector_flows("industry", sector_limit), cache_key=f"ind:{sector_limit}", ttl=ttl_slow, prefer="backup", force=force),
+            manager.execute("概念资金", lambda p: p.fetch_sector_flows("concept", sector_limit), cache_key=f"con:{sector_limit}", ttl=ttl_slow, prefer="backup", force=force),
             _get_yesterday_volume_cached(),
         )
         ch_itrend = "sina_futures"
@@ -245,6 +298,7 @@ async def get_dashboard(
             b["flat"] = fl_s
             b["total"] = tot_s
             b["up_ratio"] = round(up_s / tot_s * 100.0, 1)
+            b["estimated"] = True
     idx_breadth["breadth"] = b
 
     flow = _record_market_flow_series(flow)
@@ -321,10 +375,10 @@ async def get_trend_only(
                     "个股分时",
                     lambda p: p.fetch_intraday_trend(index_code),
                     cache_key=f"trend:{index_code}",
-                    ttl=5.0,
+                    ttl=12.0,
                     prefer="backup",
                 ),
-                _fetch_stock_ticks_safe(index_code, ttl=20.0),
+                _fetch_stock_ticks_safe(index_code, ttl=30.0),
             )
             trend_flow = _empty_stock_flow()
             microstructure = analyze_intraday_microstructure(
@@ -340,7 +394,7 @@ async def get_trend_only(
                 "指数分时",
                 lambda p: p.fetch_intraday_trend(index_code),
                 cache_key=f"trend:{index_code}",
-                ttl=5.0,
+                ttl=12.0,
                 prefer="backup",
             )
             trend_flow = None
@@ -361,7 +415,7 @@ async def get_stock_microstructure(
     force: bool = Query(False),
 ) -> Dict[str, Any]:
     """Dedicated endpoint for intraday tick microstructure & split-order divergence analysis."""
-    ttl = 0.0 if force else 20.0
+    ttl = 20.0
     try:
         (trend, _), stock_ticks = await asyncio.gather(
             manager.execute(
@@ -370,8 +424,9 @@ async def get_stock_microstructure(
                 cache_key=f"trend:{stock_code}",
                 ttl=ttl,
                 prefer="backup",
+                force=force,
             ),
-            _fetch_stock_ticks_safe(stock_code, ttl=ttl),
+            _fetch_stock_ticks_safe(stock_code, ttl=ttl, force=force),
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -410,9 +465,9 @@ async def get_watchlist(
     if not code_list:
         return {"items": [], "channel": manager.active_channel}
     key = f"wl:{','.join(sorted(code_list))}"
-    ttl_wl = 0.0 if force else 5.0
+    ttl_wl = 12.0
     try:
-        use_fuyao = manager.mode != "backup" and manager.primary.enabled
+        use_fuyao = manager.is_primary_available()
 
         async def _fetch_fuyao_safe() -> Dict[str, Any]:
             try:
@@ -422,6 +477,8 @@ async def get_watchlist(
                     cache_key=f"wl_fq:{key}",
                     ttl=ttl_wl,
                     prefer="primary",
+                    allow_fallback=False,
+                    force=force,
                 )
                 return fq or {}
             except Exception:
@@ -435,6 +492,7 @@ async def get_watchlist(
                     cache_key=key,
                     ttl=ttl_wl,
                     prefer="backup",
+                    force=force,
                 ),
                 _fetch_fuyao_safe(),
             )
@@ -451,6 +509,7 @@ async def get_watchlist(
                 cache_key=key,
                 ttl=ttl_wl,
                 prefer="backup",
+                force=force,
             )
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc))
@@ -471,10 +530,28 @@ async def get_fuyao_pulse(force: bool = Query(False)) -> Dict[str, Any]:
             "ladder": [],
             "anomalies": [],
         }
+
+    cached_pulse = manager.primary._pulse_cache[1]
+    if not manager.is_primary_available():
+        reason = "当前为仅腾讯+新浪模式" if manager.mode == "backup" else "Fuyao 通道冷却中，暂用缓存"
+        if cached_pulse:
+            return {"enabled": True, "stale": True, "paused_reason": reason, **cached_pulse}
+        return {
+            "enabled": True,
+            "stale": True,
+            "paused_reason": reason,
+            "stats": {"limit_up": 0, "limit_down": 0, "broken_limit": 0, "seal_rate_pct": 0.0, "max_board": 0},
+            "ladder": [],
+            "anomalies": [],
+        }
+
     try:
         pulse = await manager.primary.fetch_market_pulse(force=force)
         return {"enabled": True, **pulse}
     except Exception as exc:
+        manager.record_primary_failure(exc, action_name="涨停梯队与异动")
+        if cached_pulse:
+            return {"enabled": True, "stale": True, "error": str(exc), **cached_pulse}
         return {
             "enabled": True,
             "error": str(exc),
@@ -508,7 +585,7 @@ async def get_breaking_news(
                 async def _eval_news(it: dict[str, Any]) -> dict[str, Any] | None:
                     async with sem:
                         return await laya_client.decide(
-                            f"[A股突发快讯] {it['raw_text'][:260]}",
+                            format_news_prompt(it.get("raw_text", ""), it.get("ai", {}).get("sectors")),
                             "判断该突发财经快讯对A股的短线情绪影响",
                             channel="news",
                         )
@@ -532,8 +609,14 @@ async def get_breaking_news(
 
         is_trading = get_trading_session_status()["code"] == "trading"
         sh_price = (await _get_current_sh_price()) if is_trading else 0.0
-        training_store.record_news_samples(items, sh_price)
-        human_map = training_store.get_human_labels_map([str(x["id"]) for x in items])
+
+        def _sync_news_db() -> tuple[dict[str, str], dict[str, Any]]:
+            training_store.record_news_samples(items, sh_price)
+            hmap = training_store.get_human_labels_map([str(x["id"]) for x in items])
+            stats = training_store.get_stats()
+            return hmap, stats
+
+        human_map, learning_stats = await asyncio.to_thread(_sync_news_db)
         for it in items:
             it["human_label"] = human_map.get(str(it["id"]))
     except Exception as exc:
@@ -542,7 +625,7 @@ async def get_breaking_news(
         "timestamp": datetime.now().strftime("%H:%M:%S"),
         "ai_status": ai_engine.get_status(),
         "laya_status": laya_client.get_status(),
-        "learning_stats": training_store.get_stats(),
+        "learning_stats": learning_stats,
         "items": items,
     }
 
@@ -565,7 +648,7 @@ async def run_ai_direction_advice(
     # If local Laya System-1 server is online, override stance & confidence with Laya calibrated decision
     if await laya_client.ensure_online():
         laya_res = await laya_client.decide(
-            f"[A股盘面状态] {state_text}",
+            format_trend_prompt(state_text),
             "判断未来15分钟A股短线方向倾向",
         )
         if laya_res:
@@ -588,23 +671,27 @@ async def run_ai_direction_advice(
             sh_price = float(idx.get("price", 0.0))
             break
 
-    sample_id = training_store.record_trend_sample(
-        state_text=state_text,
-        pred_label=advice.get("stance_type", "neutral"),
-        confidence=int(advice.get("confidence", 60)),
-        engine=str(advice.get("engine", "local_rule")),
-        sh_price=sh_price,
-    )
+    def _sync_advise_db() -> tuple[int, dict[str, Any]]:
+        sid = training_store.record_trend_sample(
+            state_text=state_text,
+            pred_label=advice.get("stance_type", "neutral"),
+            confidence=int(advice.get("confidence", 60)),
+            engine=str(advice.get("engine", "local_rule")),
+            sh_price=sh_price,
+        )
+        if sh_price > 0:
+            training_store.backfill_outcomes(sh_price, horizon_seconds=900)
+        return sid, training_store.get_stats()
+
+    sample_id, learning_stats = await asyncio.to_thread(_sync_advise_db)
     advice["sample_id"] = sample_id
-    if sh_price > 0:
-        training_store.backfill_outcomes(sh_price, horizon_seconds=900)
 
     return {
         "advice": advice,
         "history": ai_engine.advice_history,
         "ai_status": ai_engine.get_status(),
         "laya_status": laya_client.get_status(),
-        "learning_stats": training_store.get_stats(),
+        "learning_stats": learning_stats,
     }
 
 
@@ -692,27 +779,29 @@ async def scan_5m_t0_signals(
     alerts = [s for s in [im_sig, *stock_signals] if is_trading and s and s.get("alert_now")]
 
     # Persist all qualified (>90% win-rate) signals for today into SQLite so they never disappear
-    if is_trading and alerts:
-        for sig in alerts:
-            training_store.record_t0_signal(sig)
+    def _sync_t0_db() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if is_trading and alerts:
+            for sig in alerts:
+                training_store.record_t0_signal(sig)
+        hist = training_store.get_today_t0_signals()
+        if record_history and is_trading and im_bars:
+            pred_3way = "bull" if im_sig["action_type"] == "buy" else ("bear" if im_sig["action_type"] == "sell" else "neutral")
+            training_store.record_trend_sample(
+                state_text=build_5m_state_text(im_sig),
+                pred_label=pred_3way,
+                confidence=int(im_sig["win_rate"]),
+                engine=str(im_sig["engine"]),
+                sh_price=float(im_sig["price"]),
+            )
+        return hist, training_store.get_stats()
 
-    today_history = training_store.get_today_t0_signals()
-
-    if record_history and is_trading and im_bars:
-        pred_3way = "bull" if im_sig["action_type"] == "buy" else ("bear" if im_sig["action_type"] == "sell" else "neutral")
-        training_store.record_trend_sample(
-            state_text=build_5m_state_text(im_sig),
-            pred_label=pred_3way,
-            confidence=int(im_sig["win_rate"]),
-            engine=str(im_sig["engine"]),
-            sh_price=float(im_sig["price"]),
-        )
+    today_history, learning_stats = await asyncio.to_thread(_sync_t0_db)
 
     return {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
         "ai_status": ai_engine.get_status(),
         "laya_status": laya_client.get_status(),
-        "learning_stats": training_store.get_stats(),
+        "learning_stats": learning_stats,
         "im": im_sig,
         "focus_stock": focus_stock_sig,
         "watchlist_signals": stock_signals,
@@ -723,9 +812,10 @@ async def scan_5m_t0_signals(
 
 @app.get("/api/learning/stats")
 async def get_learning_stats() -> Dict[str, Any]:
+    stats = await asyncio.to_thread(training_store.get_stats)
     return {
         "laya_status": laya_client.get_status(),
-        "stats": training_store.get_stats(),
+        "stats": stats,
         "auto_train": auto_trainer.get_status(),
     }
 
@@ -743,21 +833,29 @@ async def update_laya_train_config(req: AutoTrainConfigRequest) -> Dict[str, Any
 @app.post("/api/learning/feedback")
 async def submit_learning_feedback(req: FeedbackRequest) -> Dict[str, Any]:
     try:
-        res = training_store.submit_feedback(req.kind, req.sample_id, req.human_label)
+        def _sync_fb() -> tuple[dict[str, Any], dict[str, Any]]:
+            r = training_store.submit_feedback(req.kind, req.sample_id, req.human_label)
+            return r, training_store.get_stats()
+
+        res, stats = await asyncio.to_thread(_sync_fb)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {
         **res,
-        "stats": training_store.get_stats(),
+        "stats": stats,
     }
 
 
 @app.post("/api/learning/export")
 async def export_laya_dataset() -> Dict[str, Any]:
-    info = training_store.export_laya_jsonl()
+    def _sync_export() -> tuple[dict[str, Any], dict[str, Any]]:
+        info = training_store.export_laya_jsonl()
+        return info, training_store.get_stats()
+
+    info, stats = await asyncio.to_thread(_sync_export)
     return {
         **info,
-        "stats": training_store.get_stats(),
+        "stats": stats,
     }
 
 
@@ -798,8 +896,14 @@ if STATIC_DIR.exists():
 
 
 @app.get("/")
-async def index_page() -> FileResponse:
+async def index_page() -> HTMLResponse:
     # Opening the workbench in Chrome automatically wakes up local Laya RTX 3060 server on demand
     if not await laya_client.ensure_online():
         laya_client.spawn_if_needed()
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    meta = f'<meta name="ashare-token" content="{html_lib.escape(app.state.api_token, quote=True)}" />'
+    if "</head>" in text:
+        text = text.replace("</head>", f"  {meta}\n</head>", 1)
+    else:
+        text = meta + "\n" + text
+    return HTMLResponse(content=text, headers={"Cache-Control": "no-store"})
