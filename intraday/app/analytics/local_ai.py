@@ -15,15 +15,35 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 if (ROOT.parent / "llm_client.py").exists() and str(ROOT.parent) not in sys.path:
     sys.path.insert(0, str(ROOT.parent))
 
-import llm_client  # noqa: E402
+try:
+    import llm_client  # noqa: E402
+except ImportError:  # 盘中目录被单独部署且缺少根目录 llm_client.py：云端 LLM 不可用，回退本地 Ollama/规则
+    llm_client = None  # type: ignore[assignment]
 
 CONFIG_CANDIDATES = (ROOT.parent / "config.json", ROOT / "config.json")
-VALID_PROVIDERS = llm_client.VALID_PROVIDERS
+VALID_PROVIDERS = tuple(getattr(llm_client, "VALID_PROVIDERS", ()))
 
 
 def _extract_json_block(text: str) -> Any:
     """Extract first valid JSON object/array from LLM response text."""
-    return llm_client.extract_json_payload(text)
+    if llm_client is not None:
+        return llm_client.extract_json_payload(text)
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.S | re.I)
+    if fence:
+        cleaned = fence.group(1).strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+    m = re.search(r"(\{.*\}|\[.*\])", cleaned, flags=re.S)
+    if not m:
+        raise ValueError("No JSON found in LLM output")
+    return json.loads(m.group(1))
+
+
+# 盘中场景对响应速度敏感：云端调用最长等待 25 秒，不继承复盘用的全局 timeout_sec
+CLOUD_CALL_MAX_SEC = 25.0
 
 
 class LocalAIEngine:
@@ -68,7 +88,11 @@ class LocalAIEngine:
             try:
                 mtime = chosen_path.stat().st_mtime
                 if mtime != self._cfg_mtime or not self._cfg_cache:
-                    self._cfg_cache = llm_client.read_ai_section(chosen_path)
+                    if llm_client is None:
+                        raw_root = json.loads(chosen_path.read_text(encoding="utf-8"))
+                        self._cfg_cache = raw_root.get("ai_review") if isinstance(raw_root, dict) else {}
+                    else:
+                        self._cfg_cache = llm_client.read_ai_section(chosen_path)
                     self._cfg_mtime = mtime
             except Exception:
                 pass
@@ -76,6 +100,14 @@ class LocalAIEngine:
             self._cfg_cache = {}
             self._cfg_mtime = -1.0
 
+        if llm_client is None:
+            raw_cfg = self._cfg_cache if isinstance(self._cfg_cache, dict) else {}
+            prov = str(raw_cfg.get("provider") or "").strip().lower()
+            try:
+                timeout_sec = max(10, min(180, int(raw_cfg.get("timeout_sec") or 30)))
+            except Exception:
+                timeout_sec = 30
+            return {"provider": "rule" if prov == "rule" else "ollama", "timeout_sec": timeout_sec}
         return llm_client.load_ai_config(
             CONFIG_CANDIDATES,
             default_timeout=30,
@@ -223,7 +255,7 @@ class LocalAIEngine:
         url, headers, payload, model = llm_client.build_gemini_request(
             cfg, system_prompt, user_prompt, temperature=0.2, max_output_tokens=max_tokens
         )
-        timeout = llm_client.resolve_timeout(cfg, default_sec=25.0)
+        timeout = llm_client.resolve_timeout(cfg, default_sec=25.0, max_sec=CLOUD_CALL_MAX_SEC)
         resp = await self._client.post(url, headers=headers, json=payload, timeout=timeout)
         resp.raise_for_status()
         text = llm_client.parse_gemini_response(resp.json())
@@ -239,7 +271,7 @@ class LocalAIEngine:
         url, headers, body, model = llm_client.build_openai_request(
             cfg, system_prompt, user_prompt, temperature=0.2, max_tokens=max_tokens
         )
-        timeout = llm_client.resolve_timeout(cfg, default_sec=25.0)
+        timeout = llm_client.resolve_timeout(cfg, default_sec=25.0, max_sec=CLOUD_CALL_MAX_SEC)
         resp = await self._client.post(url, headers=headers, json=body, timeout=timeout)
         if resp.status_code == 400 and "response_format" in resp.text:
             body.pop("response_format", None)

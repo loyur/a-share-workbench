@@ -176,6 +176,53 @@ class CloudAiUnifiedTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("params", captured["kwargs"])
         self.assertEqual(captured["kwargs"]["headers"]["x-goog-api-key"], "gem-local-key")
 
+    async def test_cloud_call_keeps_intraday_timeout_cap(self) -> None:
+        """盘中调用不继承复盘用的全局 timeout_sec：配置 180 秒时仍最长等待 25 秒"""
+        captured: dict = {}
+
+        class _DummyResp:
+            def __init__(self, body: dict) -> None:
+                self._body = body
+                self.status_code = 200
+                self.text = ""
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._body
+
+        async def _fake_post(url, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+            if "generateContent" in url:
+                return _DummyResp({"candidates": [{"content": {"parts": [{"text": '{"stance":"震荡"}'}]}}]})
+            return _DummyResp({"choices": [{"message": {"content": '{"stance":"震荡"}'}}]})
+
+        with mock.patch.object(self.engine._client, "post", side_effect=_fake_post):
+            await self.engine._call_gemini({"gemini_api_key": "k", "timeout_sec": 180}, "sys", "usr")
+            self.assertEqual(captured["timeout"], 25.0)
+            await self.engine._call_openai_compat({"openai_api_key": "k", "timeout_sec": 180}, "sys", "usr")
+            self.assertEqual(captured["timeout"], 25.0)
+
+    async def test_missing_llm_client_degrades_gracefully(self) -> None:
+        """盘中目录单独部署、缺少根目录 llm_client.py 时：服务可启动，云端 LLM 不可用并回退本地/规则"""
+        with mock.patch.object(local_ai, "llm_client", None):
+            cfg = self.engine._load_workbench_ai_config()
+            self.assertEqual(cfg["provider"], "ollama")
+            self.assertFalse(self.engine.has_cloud_llm())
+            self.assertEqual(local_ai._extract_json_block('前置说明 {"a": 1} 后缀'), {"a": 1})
+            self.assertEqual(local_ai._extract_json_block('```json\n{"a": 2}\n```\n[注：仅作参考]'), {"a": 2})
+            with self.assertRaises(ValueError):
+                local_ai._extract_json_block("没有 JSON 的输出")
+            # 显式配置 provider=rule 时应保留 rule，而不是强制改为 ollama
+            self.engine._cfg_cache = {"provider": "rule", "timeout_sec": 15}
+            self.engine._cfg_mtime = 1e18
+            with mock.patch.object(local_ai, "CONFIG_CANDIDATES", (Path(__file__),)):
+                cfg_rule = self.engine._load_workbench_ai_config()
+            self.assertEqual(cfg_rule["provider"], "rule")
+            self.assertEqual(cfg_rule["timeout_sec"], 15)
+        self.assertTrue(self.engine.has_cloud_llm())
+
 
 if __name__ == "__main__":
     unittest.main()

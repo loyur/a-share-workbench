@@ -1237,6 +1237,20 @@ def open_desktop_workbench(date_iso: str):
     open_in_chrome(LATEST_HTML_PATH)
 
 
+def _latest_trading_data_date() -> str:
+    """返回 data/ 下最新的交易日日期（跳过非交易日占位文件与损坏文件），无数据时返回空串"""
+    if not DATA_DIR.exists():
+        return ""
+    for p in sorted(DATA_DIR.glob("????-??-??.json"), reverse=True):
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("is_trading_day") is not False:
+            return p.stem
+    return ""
+
+
 def render_date(date_iso: str, rebuild_archive: bool = True) -> dict[str, Any]:
     """进程内渲染指定日期 HTML/Markdown 报告，并按需刷新历史归档目录。"""
     data_path = DATA_DIR / f"{date_iso}.json"
@@ -1259,8 +1273,11 @@ def render_date(date_iso: str, rebuild_archive: bool = True) -> dict[str, Any]:
         atomic_write_text(report_html_path, html_out, encoding="utf-8")
         atomic_write_text(report_md_path, md_out, encoding="utf-8")
 
-        latest_html = html_out.replace('href="../历史复盘目录.html"', 'href="历史复盘目录.html"')
-        atomic_write_text(LATEST_HTML_PATH, latest_html, encoding="utf-8")
+        is_latest = data.get("is_trading_day") is not False and date_iso >= _latest_trading_data_date()
+        if is_latest:
+            # 仅最新交易日的报告可作为“最新复盘.html”，重渲历史日期不得覆盖它
+            latest_html = html_out.replace('href="../历史复盘目录.html"', 'href="历史复盘目录.html"')
+            atomic_write_text(LATEST_HTML_PATH, latest_html, encoding="utf-8")
 
         if has_analysis and analysis.get("potential_stocks"):
             update_picks_history(date_iso, analysis.get("potential_stocks", []))
@@ -1272,6 +1289,7 @@ def render_date(date_iso: str, rebuild_archive: bool = True) -> dict[str, Any]:
             "md_path": report_md_path,
             "has_analysis": has_analysis,
             "rebuild_archive": rebuild_archive,
+            "is_latest": is_latest,
         }
 
 
@@ -1290,8 +1308,9 @@ def main():
 
     date_iso = args.date or datetime.datetime.now().strftime("%Y-%m-%d")
     res = render_date(date_iso, rebuild_archive=not args.skip_archive)
+    latest_desc = str(LATEST_HTML_PATH) if res.get("is_latest") else f"(历史日期，未覆盖 {LATEST_HTML_PATH})"
     print(
-        f"OK: rendered {res['html_path']}, {res['md_path']}, {LATEST_HTML_PATH}"
+        f"OK: rendered {res['html_path']}, {res['md_path']}, {latest_desc}"
         f"{', ' + str(ARCHIVE_HTML_PATH) if res['rebuild_archive'] else ''} "
         f"(has_analysis={res['has_analysis']})"
     )

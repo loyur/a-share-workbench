@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.analytics.intraday_t0 import analyze_5m_t0_signal, build_5m_state_text  # noqa: E402
+from app.atomic_io import atomic_write_json  # noqa: E402
 
 DEFAULT_WATCHLIST_PATH = ROOT.parent / "watchlist.md"
 DATA_DIR = ROOT / "data"
@@ -352,8 +353,7 @@ def _load_t0_state(state_path: Path) -> Dict[str, Any]:
 
 
 def _save_t0_state(state_path: Path, state: Dict[str, Any]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(state_path, state, trailing_newline=False)
 
 
 def _balance_samples(samples: List[Dict[str, Any]], max_per_class: int = 450) -> tuple[List[Dict[str, Any]], Dict[str, int]]:

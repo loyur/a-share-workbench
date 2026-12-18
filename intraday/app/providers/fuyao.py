@@ -114,6 +114,7 @@ class FuyaoProvider(BaseMarketProvider):
         )
         self._limit_stats_lock = asyncio.Lock()
         self._pulse_cache: tuple[float, Dict[str, Any]] = (0.0, {})
+        self._pulse_cached_at: float = 0.0
         self._pulse_lock = asyncio.Lock()
         self._news_cache: tuple[float, List[Dict[str, Any]]] = (0.0, [])
         self._news_lock = asyncio.Lock()
@@ -424,7 +425,17 @@ class FuyaoProvider(BaseMarketProvider):
             "anomalies": anomalies,
         }
         self._pulse_cache = (time.monotonic() + self.pulse_ttl, result)
+        self._pulse_cached_at = time.monotonic()
         return result
+
+    def get_cached_pulse(self) -> tuple[Dict[str, Any], int | None]:
+        """返回缓存的涨停梯队数据及其已缓存秒数；无缓存时返回 ({}, None)"""
+        data = self._pulse_cache[1]
+        if not data:
+            return {}, None
+        if self._pulse_cached_at <= 0.0:
+            return data, None
+        return data, max(0, int(time.monotonic() - self._pulse_cached_at))
 
     async def fetch_flash_news(self, limit: int = 20, important_only: bool = False) -> List[Dict[str, Any]]:
         now = time.monotonic()

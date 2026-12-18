@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -66,6 +67,54 @@ import render_report
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$")
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+# 需要作为 HTML 文档加载的页面路由（禁止被图片/脚本/iframe 以外的嵌入方式加载）
+_PAGE_ROUTES = ("/", "/review")
+
+
+def _referer_origin(request: Request) -> str:
+    ref = (request.headers.get("referer") or "").strip()
+    if not ref:
+        return ""
+    parts = urllib.parse.urlsplit(ref)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc.lower()}"
+
+
+def _browser_embed_block_reason(request: Request, path: str) -> str | None:
+    """拦截外部网页对本地服务的被动访问。
+
+    图片 / iframe / no-cors 请求不携带 Origin 头，仅靠 Origin 校验拦不住，
+    这里依据浏览器发送的 Sec-Fetch-* 头判断；非浏览器客户端不带这些头，直接放行。
+    """
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    dest = (request.headers.get("sec-fetch-dest") or "").strip().lower()
+    if not site and not dest:
+        return None
+    if site == "cross-site":
+        # 允许用户主动点击链接打开页面；允许本机其他本地端口页面以 iframe 嵌入
+        if dest == "document":
+            return None
+        if dest == "iframe" and _LOCAL_ORIGIN_RE.match(_referer_origin(request)):
+            return None
+        return "禁止跨站嵌入访问本地服务"
+    if path in _PAGE_ROUTES and dest not in ("", "document", "iframe"):
+        return "页面仅允许作为文档加载"
+    return None
+
+
+class _ApiOnlyCors(CORSMiddleware):
+    """仅对 /api/ 路径输出 CORS 响应头。
+
+    HTML 页面（meta 中含本地令牌）绝不跨域可读，否则本机任意端口上的网页
+    都能先 GET / 读走令牌、再携带令牌调用全部本地 API。
+    """
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and not str(scope.get("path") or "").startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def _extract_host_name(host_header: str) -> str:
@@ -107,6 +156,46 @@ def _file_sig(path: Path) -> tuple[bool, int, int]:
         return (True, st.st_mtime_ns, st.st_size)
     except OSError:
         return (False, 0, 0)
+
+
+_AI_REVIEW_LOCK = threading.Lock()
+_AI_REVIEW_DATES: set[str] = set()
+
+
+def _job_touches_ai_review(job: dict[str, Any], date_iso: str) -> bool:
+    """判断一个运行中的后台任务是否会对指定日期执行 AI 复盘"""
+    if job.get("status") != "running":
+        return False
+    mode = job.get("mode")
+    if mode == "ai_only":
+        return job.get("date_iso") == date_iso
+    if job.get("ai_mode") == "none" or mode == "render_only":
+        return False
+    if mode == "sync_missing":
+        # 批量补齐任务可能包含仅需渲染的日期，只有会执行 AI 的日期才算冲突
+        ai_dates = job.get("ai_dates")
+        if ai_dates is None:
+            ai_dates = job.get("dates") or []
+        return date_iso in ai_dates
+    return job.get("date_iso") == date_iso
+
+
+def _claim_ai_review(date_iso: str) -> None:
+    """同一日期同一时刻只允许一个进程内 AI 复盘请求，且不与后台任务撞车（重复请求返回 409）"""
+    with _AI_REVIEW_LOCK:
+        if date_iso in _AI_REVIEW_DATES:
+            raise HTTPException(status_code=409, detail="该日期的 AI 复盘正在进行中，请等待完成")
+        with JOBS_LOCK:
+            for active_id in (ACTIVE_SYNC_JOB_ID, ACTIVE_TASK_JOB_ID):
+                job = JOBS.get(active_id) if active_id else None
+                if job and _job_touches_ai_review(job, date_iso):
+                    raise HTTPException(status_code=409, detail="后台任务正在处理该日期，请等待其完成后再试")
+        _AI_REVIEW_DATES.add(date_iso)
+
+
+def _release_ai_review(date_iso: str) -> None:
+    with _AI_REVIEW_LOCK:
+        _AI_REVIEW_DATES.discard(date_iso)
 
 
 def _prune_jobs(max_finished: int = 50) -> None:
@@ -758,39 +847,67 @@ def _start_sync_missing_job(
 
     job_id = uuid.uuid4().hex[:10]
     dates_list = [x["date"] for x in plan]
-    with JOBS_LOCK:
-        if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
-            existing = JOBS[ACTIVE_SYNC_JOB_ID]
-            return {
-                "job_id": ACTIVE_SYNC_JOB_ID,
+    ai_dates = [x["date"] for x in plan if x["action"] != "render_only"]
+    with _AI_REVIEW_LOCK:
+        with JOBS_LOCK:
+            if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
+                existing = JOBS[ACTIVE_SYNC_JOB_ID]
+                return {
+                    "job_id": ACTIVE_SYNC_JOB_ID,
+                    "status": "running",
+                    "already_running": True,
+                    "total": (existing.get("progress") or {}).get("total", len(existing.get("dates") or [])),
+                    "dates": list(existing.get("dates") or []),
+                }
+            if ACTIVE_TASK_JOB_ID and ACTIVE_TASK_JOB_ID in JOBS:
+                existing_t = JOBS[ACTIVE_TASK_JOB_ID]
+                if existing_t.get("status") == "running":
+                    return {
+                        "job_id": ACTIVE_TASK_JOB_ID,
+                        "status": "running",
+                        "already_running": True,
+                        "total": 1,
+                        "dates": [existing_t.get("date_iso")] if existing_t.get("date_iso") else [],
+                    }
+            if ai_mode != "none":
+                conflict_dates = sorted(_AI_REVIEW_DATES.intersection(ai_dates))
+                if conflict_dates:
+                    msg = f"AI 复盘正在处理 {', '.join(conflict_dates)}，请等待完成后再试"
+                    if trigger == "manual":
+                        raise HTTPException(status_code=409, detail=msg)
+                    return {
+                        "job_id": None,
+                        "status": "busy",
+                        "already_running": False,
+                        "total": 0,
+                        "dates": conflict_dates,
+                        "message": f"AI 复盘正在处理 {', '.join(conflict_dates)}，暂缓补齐",
+                    }
+            _prune_jobs()
+            ACTIVE_SYNC_JOB_ID = job_id
+            JOBS[job_id] = {
+                "job_id": job_id,
+                "date_iso": plan[-1]["date"],
+                "mode": "sync_missing",
+                "ai_mode": ai_mode,
+                "ai_dates": ai_dates,
+                "trigger": trigger,
+                "dates": dates_list,
+                "completed_dates": [],
+                "progress": {
+                    "current": 0,
+                    "total": len(plan),
+                    "current_date": plan[0]["date"],
+                    "phase": "准备中",
+                    "ok_count": 0,
+                    "fail_count": 0,
+                },
                 "status": "running",
-                "already_running": True,
-                "total": (existing.get("progress") or {}).get("total", len(existing.get("dates") or [])),
-                "dates": list(existing.get("dates") or []),
+                "logs": [f"[{'自动巡检' if trigger == 'auto' else '手动一键'}] 待补齐日期共 {len(plan)} 天：{', '.join(dates_list)}"],
+                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "finished_at": None,
+                "error": None,
             }
-        _prune_jobs()
-        ACTIVE_SYNC_JOB_ID = job_id
-        JOBS[job_id] = {
-            "job_id": job_id,
-            "date_iso": plan[-1]["date"],
-            "mode": "sync_missing",
-            "trigger": trigger,
-            "dates": dates_list,
-            "completed_dates": [],
-            "progress": {
-                "current": 0,
-                "total": len(plan),
-                "current_date": plan[0]["date"],
-                "phase": "准备中",
-                "ok_count": 0,
-                "fail_count": 0,
-            },
-            "status": "running",
-            "logs": [f"[{'自动巡检' if trigger == 'auto' else '手动一键'}] 待补齐日期共 {len(plan)} 天：{', '.join(dates_list)}"],
-            "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "finished_at": None,
-            "error": None,
-        }
     t = threading.Thread(
         target=_run_batch_sync_thread,
         args=(job_id, plan, ai_mode, req.backfill_20d_cache),
@@ -888,6 +1005,8 @@ class AutoSyncScheduler:
         )
         if res.get("status") == "up_to_date":
             self.last_result = "已完整，无需补齐"
+        elif res.get("status") == "busy":
+            self.last_result = res.get("message") or "AI 复盘进行中，暂缓补齐"
         elif res.get("already_running"):
             self.last_result = "后台补齐任务运行中"
         else:
@@ -950,16 +1069,22 @@ def create_app(
             return JSONResponse({"detail": "禁止非本地 Origin 跨域请求"}, status_code=403)
 
         path = request.url.path
+        block_reason = _browser_embed_block_reason(request, path)
+        if block_reason:
+            return JSONResponse({"detail": block_reason}, status_code=403)
+
         if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/health":
             provided = (request.headers.get("x-local-token") or "").strip()
             if not provided and path.endswith("/stream"):
                 provided = (request.query_params.get("token") or "").strip()
-            if not provided or not hmac.compare_digest(provided, app.state.api_token):
+            expected = str(app.state.api_token)
+            # compare_digest 比较 str 时遇到非 ASCII 字符会抛 TypeError，统一按字节比较
+            if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
                 return JSONResponse({"detail": "无效的本地访问令牌"}, status_code=403)
         return await call_next(request)
 
     app.add_middleware(
-        CORSMiddleware,
+        _ApiOnlyCors,
         allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
@@ -1234,6 +1359,7 @@ def create_app(
     @app.post("/api/ai/review/{date_iso}")
     def run_full_ai_review_api(date_iso: str, body: FullAiReviewIn | None = None):
         _validate_date(date_iso)
+        _claim_ai_review(date_iso)
         req = body or FullAiReviewIn()
         try:
             return generate_full_review(
@@ -1245,10 +1371,13 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"AI 复盘失败: {exc}")
+        finally:
+            _release_ai_review(date_iso)
 
     @app.post("/api/watchlist/ai-review/{date_iso}")
     def run_watchlist_ai_review(date_iso: str, body: WatchlistAiRunIn | None = None):
         _validate_date(date_iso)
+        _claim_ai_review(date_iso)
         req = body or WatchlistAiRunIn()
         try:
             return generate_watchlist_comments(
@@ -1261,6 +1390,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"自选股 AI 点评失败: {exc}")
+        finally:
+            _release_ai_review(date_iso)
 
     @app.get("/api/notes/{date_iso}")
     def get_note(date_iso: str):
@@ -1297,37 +1428,41 @@ def create_app(
             raise HTTPException(status_code=400, detail="不支持的任务模式")
 
         ai_mode = _resolve_ai_mode(body.ai_mode, body.run_watchlist_ai)
+        touches_ai = body.mode == "ai_only" or (body.mode != "render_only" and ai_mode != "none")
         job_id = uuid.uuid4().hex[:10]
-        with JOBS_LOCK:
-            if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
-                raise HTTPException(status_code=409, detail="后台批量补齐任务正在运行中，请等待其完成")
-            if ACTIVE_TASK_JOB_ID and ACTIVE_TASK_JOB_ID in JOBS:
-                running_job = JOBS[ACTIVE_TASK_JOB_ID]
-                if running_job.get("status") == "running":
-                    same_params = (
-                        running_job.get("date_iso") == date_iso
-                        and running_job.get("mode") == body.mode
-                        and bool(running_job.get("force")) == bool(body.force)
-                        and running_job.get("ai_mode") == ai_mode
-                    )
-                    if same_params:
-                        return {"job_id": ACTIVE_TASK_JOB_ID, "status": "running", "already_running": True}
-                    raise HTTPException(status_code=409, detail="已有单日任务正在运行中，请等待其完成")
-            _prune_jobs()
-            ACTIVE_TASK_JOB_ID = job_id
-            JOBS[job_id] = {
-                "job_id": job_id,
-                "date_iso": date_iso,
-                "mode": body.mode,
-                "force": bool(body.force),
-                "ai_mode": ai_mode,
-                "status": "running",
-                "logs": [],
-                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
-                "finished_at": None,
-                "finished_mono": None,
-                "error": None,
-            }
+        with _AI_REVIEW_LOCK:
+            if touches_ai and date_iso in _AI_REVIEW_DATES:
+                raise HTTPException(status_code=409, detail="该日期的 AI 复盘正在进行中，请等待其完成")
+            with JOBS_LOCK:
+                if ACTIVE_SYNC_JOB_ID and ACTIVE_SYNC_JOB_ID in JOBS and JOBS[ACTIVE_SYNC_JOB_ID].get("status") == "running":
+                    raise HTTPException(status_code=409, detail="后台批量补齐任务正在运行中，请等待其完成")
+                if ACTIVE_TASK_JOB_ID and ACTIVE_TASK_JOB_ID in JOBS:
+                    running_job = JOBS[ACTIVE_TASK_JOB_ID]
+                    if running_job.get("status") == "running":
+                        same_params = (
+                            running_job.get("date_iso") == date_iso
+                            and running_job.get("mode") == body.mode
+                            and bool(running_job.get("force")) == bool(body.force)
+                            and running_job.get("ai_mode") == ai_mode
+                        )
+                        if same_params:
+                            return {"job_id": ACTIVE_TASK_JOB_ID, "status": "running", "already_running": True}
+                        raise HTTPException(status_code=409, detail="已有单日任务正在运行中，请等待其完成")
+                _prune_jobs()
+                ACTIVE_TASK_JOB_ID = job_id
+                JOBS[job_id] = {
+                    "job_id": job_id,
+                    "date_iso": date_iso,
+                    "mode": body.mode,
+                    "force": bool(body.force),
+                    "ai_mode": ai_mode,
+                    "status": "running",
+                    "logs": [],
+                    "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "finished_at": None,
+                    "finished_mono": None,
+                    "error": None,
+                }
         t = threading.Thread(
             target=_run_job_thread,
             args=(job_id, date_iso, body.mode, body.force, ai_mode),

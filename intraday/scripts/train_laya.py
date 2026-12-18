@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.analytics.training_store import TrainingStore  # noqa: E402
+from app.atomic_io import atomic_write_json  # noqa: E402
 
 DATA_DIR = ROOT / "data"
 MODELS_DIR = ROOT / "models"
@@ -130,8 +131,7 @@ def _load_state(state_path: Path) -> dict:
 
 
 def _save_state(state_path: Path, state: dict) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(state_path, state, trailing_newline=False)
 
 
 def _balance_records(records: list[dict], max_ratio: float = 1.5) -> tuple[list[dict], dict[str, int]]:

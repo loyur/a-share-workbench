@@ -8,7 +8,7 @@ from app.analytics.sentiment import (
     compute_turnover_forecast,
     get_trading_session_status,
 )
-from app.main import app
+from app.main import _ApiOnlyCors, app
 from app.providers.manager import DualChannelManager
 
 
@@ -359,8 +359,10 @@ class SmokeTests(unittest.TestCase):
         from unittest import mock
         from fastapi.testclient import TestClient
 
-        cors_mw = [m for m in app.user_middleware if m.cls is CORSMiddleware]
+        cors_mw = [m for m in app.user_middleware if issubclass(m.cls, CORSMiddleware)]
         self.assertTrue(cors_mw)
+        # 页面路由（含本地令牌的 HTML）不得输出 CORS 头，仅 /api/* 允许跨域
+        self.assertTrue(issubclass(cors_mw[0].cls, _ApiOnlyCors))
         self.assertNotIn("allow_origins", cors_mw[0].kwargs)
         self.assertIn("allow_origin_regex", cors_mw[0].kwargs)
 
@@ -375,6 +377,51 @@ class SmokeTests(unittest.TestCase):
             mock_sched.side_effect = _noop
             with TestClient(app):
                 mock_sched.assert_called_once()
+
+    def test_intraday_page_blocks_cross_site_embed_and_hides_token(self) -> None:
+        """盘中首页无需令牌且会唤醒 Laya：必须拦截外部网页的图片/iframe 触发，且不得跨域可读"""
+        import asyncio
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        async def _online() -> bool:
+            return True
+
+        client = TestClient(app)
+        token = app.state.api_token
+        with mock.patch("app.main.laya_client.ensure_online", side_effect=_online), \
+             mock.patch("app.main.laya_client.spawn_if_needed") as mock_spawn:
+            # 外部网页 <img src="http://127.0.0.1:8787/"> 不带 Origin，靠 Sec-Fetch-* 拦截
+            for headers in (
+                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"},
+                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"},
+                {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "image"},
+            ):
+                res = client.get("/", headers=headers)
+                self.assertEqual(res.status_code, 403, headers)
+            mock_spawn.assert_not_called()
+
+            # 正常打开 / 外壳同站 iframe 嵌入（含大写 Referer）：放行，且页面不输出 CORS 头（令牌不可被跨域读走）
+            for headers in (
+                {},
+                {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "iframe"},
+                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe", "Referer": "HTTP://LOCALHOST:8765/"},
+                {"Origin": "http://localhost:3000"},
+            ):
+                res = client.get("/", headers=headers)
+                self.assertEqual(res.status_code, 200, headers)
+                self.assertIsNone(res.headers.get("access-control-allow-origin"), headers)
+
+            # /api/* 仍允许本地 Origin 跨域携带令牌访问
+            res_api = client.get(
+                "/api/channels/status",
+                headers={"Origin": "http://localhost:3000", "X-Local-Token": token},
+            )
+            self.assertEqual(res_api.status_code, 200)
+            self.assertEqual(res_api.headers.get("access-control-allow-origin"), "http://localhost:3000")
+            # 含非 ASCII 字符的令牌返回 403 而不是 500（/api/channels/status 本身免令牌，需换需鉴权的接口）
+            res_bad = client.get("/api/learning/stats", headers={"X-Local-Token": b"caf\xe9"})
+            self.assertEqual(res_bad.status_code, 403)
 
     def test_fuyao_limit_stats_shared_and_nonempty_timeout_error(self) -> None:
         import asyncio
@@ -469,12 +516,20 @@ class SmokeTests(unittest.TestCase):
                 "anomalies": [],
             }
             manager.primary._pulse_cache = (time.monotonic() + 30.0, cached_payload)
+            manager.primary._pulse_cached_at = time.monotonic() - 125.0
 
             with mock.patch.object(manager.primary, "fetch_market_pulse", side_effect=AssertionError("should not call fuyao")):
                 res_cool = asyncio.run(get_fuyao_pulse(force=True))
             self.assertTrue(res_cool["stale"])
             self.assertIn("冷却", res_cool["paused_reason"])
             self.assertEqual(res_cool["stats"]["limit_up"], 42)
+            # 降级缓存必须带缓存时长，前端据此提示“N 分钟前”
+            self.assertTrue(120 <= res_cool["cache_age_sec"] <= 130)
+            # 若 _pulse_cached_at 未初始化（<=0），应返回 None 而不是开机时长
+            manager.primary._pulse_cached_at = 0.0
+            _, uninit_age = manager.primary.get_cached_pulse()
+            self.assertIsNone(uninit_age)
+            manager.primary._pulse_cached_at = time.monotonic() - 125.0
 
             manager.metrics[manager.primary.name].cooldown_until = 0.0
             manager.mode = "backup"
@@ -589,6 +644,30 @@ class SmokeTests(unittest.TestCase):
                     client.get("/api/learning/stats", headers={"X-Local-Token": app.state.api_token}).status_code,
                     200,
                 )
+
+    def test_auto_trainer_state_roundtrip_and_atomic_io_no_tmp_leak(self) -> None:
+        """LayaAutoTrainer 状态持久化与 atomic_write_json 序列化失败不留 .tmp"""
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from app.analytics import auto_trainer as at_mod
+        from app.atomic_io import atomic_write_json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            state_file = tmp_dir / "auto_train_state.json"
+            with mock.patch.object(at_mod, "STATE_FILE", state_file):
+                t1 = at_mod.LayaAutoTrainer(training_store=mock.MagicMock(), laya_client=mock.MagicMock())
+                t1.set_config(enabled=False, schedule_hhmm="16:05")
+                t2 = at_mod.LayaAutoTrainer(training_store=mock.MagicMock(), laya_client=mock.MagicMock())
+                self.assertFalse(t2.enabled)
+                self.assertEqual(t2.schedule_hhmm, "16:05")
+
+            bad_target = tmp_dir / "bad.json"
+            with self.assertRaises(TypeError):
+                atomic_write_json(bad_target, {"bad": object()})
+            self.assertFalse(bad_target.exists())
+            self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

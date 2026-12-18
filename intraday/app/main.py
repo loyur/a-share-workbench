@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import urllib.parse
 from typing import Any, Dict, List
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -116,6 +117,17 @@ app.state.api_token = os.environ.get("ASHARE_LOCAL_TOKEN", "").strip() or secret
 
 _LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$")
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_PAGE_ROUTES = ("/",)
+
+
+class _ApiOnlyCors(CORSMiddleware):
+    """仅对 /api/ 路径输出 CORS 响应头；HTML 页面（meta 中含本地令牌）绝不跨域可读"""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and not str(scope.get("path") or "").startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
 
 
 def _extract_host_name(host_header: str) -> str:
@@ -128,6 +140,38 @@ def _extract_host_name(host_header: str) -> str:
     return h.split(":", 1)[0]
 
 
+def _referer_origin(request: Request) -> str:
+    ref = (request.headers.get("referer") or "").strip()
+    if not ref:
+        return ""
+    parts = urllib.parse.urlsplit(ref)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc.lower()}"
+
+
+def _browser_embed_block_reason(request: Request, path: str) -> str | None:
+    """拦截外部网页对本地服务的被动访问。
+
+    图片 / iframe / no-cors 请求不携带 Origin 头，仅靠 Origin 校验拦不住，
+    这里依据浏览器发送的 Sec-Fetch-* 头判断；非浏览器客户端不带这些头，直接放行。
+    """
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    dest = (request.headers.get("sec-fetch-dest") or "").strip().lower()
+    if not site and not dest:
+        return None
+    if site == "cross-site":
+        # 允许用户主动点击链接打开页面；允许本机其他本地端口页面以 iframe 嵌入（外壳嵌入盘中页）
+        if dest == "document":
+            return None
+        if dest == "iframe" and _LOCAL_ORIGIN_RE.match(_referer_origin(request)):
+            return None
+        return "禁止跨站嵌入访问本地服务"
+    if path in _PAGE_ROUTES and dest not in ("", "document", "iframe"):
+        return "页面仅允许作为文档加载"
+    return None
+
+
 @app.middleware("http")
 async def _local_security_middleware(request: Request, call_next):
     host = _extract_host_name(request.headers.get("host", ""))
@@ -138,15 +182,20 @@ async def _local_security_middleware(request: Request, call_next):
         return JSONResponse({"detail": "禁止非本地 Origin 跨域请求"}, status_code=403)
 
     path = request.url.path
+    block_reason = _browser_embed_block_reason(request, path)
+    if block_reason:
+        return JSONResponse({"detail": block_reason}, status_code=403)
+
     if request.method != "OPTIONS" and path.startswith("/api/") and path != "/api/channels/status":
         provided = (request.headers.get("x-local-token") or "").strip()
-        if not provided or not hmac.compare_digest(provided, app.state.api_token):
+        expected = str(app.state.api_token)
+        if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
             return JSONResponse({"detail": "无效的本地访问令牌"}, status_code=403)
     return await call_next(request)
 
 
 app.add_middleware(
-    CORSMiddleware,
+    _ApiOnlyCors,
     allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
@@ -531,11 +580,17 @@ async def get_fuyao_pulse(force: bool = Query(False)) -> Dict[str, Any]:
             "anomalies": [],
         }
 
-    cached_pulse = manager.primary._pulse_cache[1]
+    cached_pulse, cached_age_sec = manager.primary.get_cached_pulse()
     if not manager.is_primary_available():
         reason = "当前为仅腾讯+新浪模式" if manager.mode == "backup" else "Fuyao 通道冷却中，暂用缓存"
         if cached_pulse:
-            return {"enabled": True, "stale": True, "paused_reason": reason, **cached_pulse}
+            return {
+                "enabled": True,
+                "stale": True,
+                "paused_reason": reason,
+                "cache_age_sec": cached_age_sec,
+                **cached_pulse,
+            }
         return {
             "enabled": True,
             "stale": True,
@@ -551,7 +606,13 @@ async def get_fuyao_pulse(force: bool = Query(False)) -> Dict[str, Any]:
     except Exception as exc:
         manager.record_primary_failure(exc, action_name="涨停梯队与异动")
         if cached_pulse:
-            return {"enabled": True, "stale": True, "error": str(exc), **cached_pulse}
+            return {
+                "enabled": True,
+                "stale": True,
+                "error": str(exc),
+                "cache_age_sec": cached_age_sec,
+                **cached_pulse,
+            }
         return {
             "enabled": True,
             "error": str(exc),

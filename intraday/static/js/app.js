@@ -1173,8 +1173,15 @@
       `<span class="badge badge-bull">最高 ${st.max_board ?? 0} 板</span>`,
     ];
     if (data.paused_reason || data.stale) {
+      const hasAge = data.cache_age_sec !== null && data.cache_age_sec !== undefined;
+      const ageSec = hasAge ? Number(data.cache_age_sec) : NaN;
+      let ageText = "";
+      if (Number.isFinite(ageSec) && ageSec >= 0) {
+        const roundedSec = Math.max(1, Math.round(ageSec / 5) * 5);
+        ageText = roundedSec < 60 ? `${roundedSec}秒前` : `${Math.max(1, Math.round(ageSec / 60))}分钟前`;
+      }
       badges.push(
-        `<span class="badge badge-neutral" title="${escapeHtml(data.paused_reason || data.error || "使用缓存")}">已降级/缓存</span>`
+        `<span class="badge badge-neutral" title="${escapeHtml(data.paused_reason || data.error || "使用缓存")}">已降级/缓存${ageText ? `（${ageText}）` : ""}</span>`
       );
     }
     badgesEl.innerHTML = badges.join("");

@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
@@ -12,30 +10,13 @@ from typing import Any, Dict, List
 import httpx
 
 from app.analytics.sentiment import is_trading_day
+from app.atomic_io import atomic_write_json
 
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 TRAIN_SCRIPT = ROOT / "scripts" / "train_laya.py"
 VENV_PYTHON = ROOT / ".venv-laya" / "Scripts" / "python.exe"
 STATE_FILE = ROOT / "data" / "auto_train_state.json"
-
-
-def _atomic_write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(str(tmp_path), str(path))
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 class LayaAutoTrainer:
@@ -77,7 +58,7 @@ class LayaAutoTrainer:
                 pass
 
     def _save_state(self) -> None:
-        _atomic_write_json(
+        atomic_write_json(
             STATE_FILE,
             {
                 "enabled": self.enabled,
