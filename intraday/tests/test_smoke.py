@@ -64,19 +64,19 @@ class SmokeTests(unittest.TestCase):
 
         mgr = DualChannelManager(cooldown_seconds=180, fail_threshold=2)
         mgr.primary.enabled = True
-        self.assertEqual([p.name for p in mgr._get_order("backup")], ["tencent_sina"])
-        self.assertEqual([p.name for p in mgr._get_order("primary")], ["fuyao", "tencent_sina"])
+        self.assertEqual([p.name for p in mgr._get_order("backup")], ["tencent"])
+        self.assertEqual([p.name for p in mgr._get_order("primary")], ["fuyao", "tencent"])
 
-        # Simulate Fuyao cooldown or disabled -> prefer='primary' falls back to tencent_sina
+        # Simulate Fuyao cooldown or disabled -> prefer='primary' falls back to tencent
         mgr.metrics["fuyao"].cooldown_until = time.monotonic() + 120
-        self.assertEqual([p.name for p in mgr._get_order("primary")], ["tencent_sina"])
+        self.assertEqual([p.name for p in mgr._get_order("primary")], ["tencent"])
 
     def test_fuyao_provider_code_norm_and_offline_graceful(self) -> None:
         import asyncio
         from app.providers.fuyao import FuyaoProvider, to_thscode
 
         self.assertEqual(to_thscode("600519"), "600519.SH")
-        self.assertEqual(to_thscode("300840"), "300840.SZ")
+        self.assertEqual(to_thscode("300750"), "300750.SZ")
         self.assertEqual(to_thscode("000001"), "000001.SH")
         self.assertEqual(to_thscode("399006"), "399006.SZ")
 
@@ -86,34 +86,72 @@ class SmokeTests(unittest.TestCase):
         self.assertFalse(hc["ok"])
         asyncio.run(prov.close())
 
-    def test_anti_ban_rate_limits_and_sina_cooldown(self) -> None:
+    def test_tencent_watchlist_single_batch_outer_inner_estimate(self) -> None:
         import asyncio
-        import time
-        from app.providers.backup import TencentSinaBackupProvider
+        from unittest import mock
+        from app.providers.backup import TencentProvider
 
-        prov = TencentSinaBackupProvider()
+        prov = TencentProvider()
         self.assertLessEqual(prov.tick_max_init_pages, 35)
         self.assertLessEqual(prov.tick_concurrency, 3)
 
-        # Verify 45s cache hit and cooldown bypass make zero network calls
-        prov._sina_flow_cache["sz300840"] = (time.monotonic() + 45.0, {"main_net": 1234.0, "main_ratio": 5.6})
-        hit = asyncio.run(prov._fetch_sina_stock_flow("sz300840"))
-        self.assertEqual(hit["main_net"], 1234.0)
+        fake_parts = [""] * 40
+        fake_parts[1] = "贵州茅台"
+        fake_parts[3] = "1500.00"
+        fake_parts[7] = "12000"  # outer
+        fake_parts[8] = "10000"  # inner
+        fake_parts[31] = "15.00"
+        fake_parts[32] = "1.01"
+        fake_parts[37] = "330000"  # amount in 万元
+        fake_parts[38] = "0.25"
 
-        prov._sina_cooldown_until = time.monotonic() + 120.0
-        miss = asyncio.run(prov._fetch_sina_stock_flow("sh600519"))
-        self.assertEqual(miss, {"main_net": 0.0, "main_ratio": 0.0})
+        with mock.patch.object(prov, "_fetch_qq_quotes", new=mock.AsyncMock(return_value={"sh600519": fake_parts})) as mock_qq:
+            rows = asyncio.run(prov.fetch_watchlist(["600519"]))
+        mock_qq.assert_awaited_once_with(["sh600519"])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["main_net"], 300_000_000.0)
+        self.assertAlmostEqual(rows[0]["main_ratio"], 9.09, places=2)
         asyncio.run(prov.close())
 
-    def test_train_scripts_cli_args_colab_compatible(self) -> None:
-        from scripts.train_laya import parse_args as parse_laya_args
-        from scripts.train_laya_t0 import parse_args as parse_t0_args
+    def test_kline_provider_index_5m_and_stale_fallback(self) -> None:
+        import asyncio
+        import httpx
+        from unittest import mock
+        from app.providers.futures import FuturesAndKLineProvider
 
-        a1 = parse_laya_args(["--data-dir", "/tmp/d", "--models-dir", "/tmp/m", "--micro-batch", "16", "--no-lock"])
-        self.assertEqual(str(a1.data_dir).replace("\\", "/"), "/tmp/d")
-        self.assertEqual(str(a1.models_dir).replace("\\", "/"), "/tmp/m")
-        self.assertEqual(a1.micro_batch, 16)
-        self.assertTrue(a1.no_lock)
+        prov = FuturesAndKLineProvider()
+        payload = {
+            "data": {
+                "sh000852": {
+                    "qt": {"sh000852": ["1", "中证1000"]},
+                    "m5": [
+                        ["202612241455", "6100.0", "6110.0", "6112.0", "6098.0", "12345"],
+                        ["202612241500", "6110.0", "6120.0", "6125.0", "6108.0", "23456"],
+                    ],
+                }
+            }
+        }
+        fake_resp = httpx.Response(200, json=payload)
+
+        async def _run():
+            try:
+                with mock.patch.object(prov, "_get_with_retry", new=mock.AsyncMock(return_value=fake_resp)):
+                    name, bars = await prov.fetch_index_5m_klines("000852", limit=60, force=True)
+                self.assertEqual(name, "中证1000")
+                self.assertEqual(len(bars), 2)
+                self.assertEqual(bars[-1]["time"], "15:00")
+                # Force refresh failure -> falls back to stale cache
+                with mock.patch.object(prov, "_get_with_retry", new=mock.AsyncMock(side_effect=RuntimeError("boom"))):
+                    name2, bars2 = await prov.fetch_index_5m_klines("000852", limit=60, force=True)
+                self.assertEqual(name2, "中证1000")
+                self.assertEqual(len(bars2), 2)
+            finally:
+                await prov.close()
+
+        asyncio.run(_run())
+
+    def test_train_scripts_cli_args_colab_compatible(self) -> None:
+        from scripts.train_laya_t0 import parse_args as parse_t0_args
 
         a2 = parse_t0_args(
             [
@@ -197,7 +235,7 @@ class SmokeTests(unittest.TestCase):
         from app.providers.backup import parse_qq_tick_page
 
         raw = (
-            'v_detail_data_sz300840=[0,"'
+            'v_detail_data_sh600519=[0,"'
             '0/09:25:00/14.93/0.08/877/1309361/B|'
             '1/09:30:03/14.90/-0.03/400/596000/S|'
             '2/09:30:06/14.88/-0.02/250/372000/B|'
@@ -259,7 +297,7 @@ class SmokeTests(unittest.TestCase):
             )
         # Sharp gap down on the last bar: pre_close=20.0, bar range=[18.9, 19.0] -> TR=1.1
         bars[-1] = {"time": "10:25", "open": 19.0, "high": 19.0, "low": 18.9, "close": 18.95, "volume": 3000.0}
-        sig = analyze_5m_t0_signal("300840", "酷特智能", bars)
+        sig = analyze_5m_t0_signal("600519", "贵州茅台", bars)
         # Without gap-down term atr5=0.20 (0.65*atr5=0.13); with gap-down TR=1.1, atr5=0.29 (0.65*atr5=0.19)
         self.assertGreaterEqual(sig["levels"]["low_buy_ref"] - sig["levels"]["stop_loss_ref"], 0.18)
 
@@ -306,55 +344,55 @@ class SmokeTests(unittest.TestCase):
         # Breadth uses smoothed 0.95 factor: 50 + (70 - 50) * 0.95 = 69.0
         self.assertEqual(dims["市场广度"], 69.0)
         # Exact limit-up/down ratio still used for consensus: 80 / 100 * 100 = 80.0
-        self.assertEqual(dims["题材情绪"], 80.0)
+        self.assertEqual(dims["涨停生态"], 80.0)
 
-    def test_training_store_prompts_and_backfill_same_half_session(self) -> None:
-        import json
+    def test_bull_bear_analysis_etf_ratio_and_seal_rate(self) -> None:
+        indices = [
+            {"code": "000001", "pct": 0.8},
+            {"code": "399001", "pct": 1.0},
+            {"code": "399006", "pct": 1.2},
+            {"code": "000300", "pct": 0.6},
+            {"code": "000852", "pct": 1.4},
+        ]
+        breadth = {"up_ratio": 75.0, "limit_up": 80, "limit_down": 5, "seal_rate_pct": 85.0, "estimated": True, "limit_exact": True}
+        flow_summary = {"main": 12e8, "etf_net_ratio": 5.0, "recent_15m_delta": 3e8}
+        res = compute_bull_bear_analysis(indices, breadth, flow_summary)
+        dims = {d["name"]: d["score"] for d in res["dimensions"]}
+        self.assertEqual(dims["宽基资金"], 69.9)
+        self.assertGreater(dims["涨停生态"], 85.0)
+        self.assertEqual(res["style"]["label"], "中小盘 / 题材占优")
+
+    def test_training_store_t0_daily_signals_dedup_and_query(self) -> None:
         import tempfile
-        from datetime import datetime
         from pathlib import Path
-        from app.analytics.training_store import TrainingStore, format_news_prompt, format_trend_prompt
-
-        self.assertEqual(format_news_prompt("央行降准", ["银行", "券商"]), "[A股突发快讯] 板块:银行,券商 | 央行降准")
-        self.assertEqual(format_trend_prompt("状态A"), "[A股盘面状态] 状态A")
+        from app.analytics.training_store import TrainingStore
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             db_path = Path(tmp) / "test.db"
-            out_jsonl = Path(tmp) / "train.jsonl"
             store = TrainingStore(db_path=db_path)
 
-            # Insert morning sample at 11:25, evaluate at 13:05 (crosses noon break -> expired)
-            am_ts = datetime(2026, 12, 17, 11, 25, 0).timestamp()
-            pm_ts = datetime(2026, 12, 17, 13, 5, 0).timestamp()
-            with store._connect() as conn:
-                conn.execute(
-                    "INSERT INTO trend_samples (created_ts, created_at, state_text, pred_label, confidence, engine, sh_price_t0) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (am_ts, "2026-12-17 11:25:00", "午盘前状态", "bull", 70, "laya", 3400.0),
-                )
-                # Valid afternoon sample at 13:05, evaluate at 13:22 (same pm session, 17min <= 20min)
-                conn.execute(
-                    "INSERT INTO news_samples (news_id, created_ts, created_at, title, raw_text, sectors, pred_label, engine, sh_price_t0) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    ("n_valid", pm_ts, "2026-12-17 13:05:00", "T1", "利好正文", "半导体", "bull", "laya", 3400.0),
-                )
+            sig = {
+                "time": "10:15",
+                "code": "600519",
+                "name": "贵州茅台",
+                "action": "强低吸信号",
+                "action_type": "buy",
+                "win_rate": 93,
+                "price": 15.20,
+                "advice_text": "建议低吸点位：15.10 ~ 15.25",
+                "reasons": ["建议低吸点位：15.10 ~ 15.25", "5m触及布林下轨", "5m RSI6=18 深度超卖"],
+            }
+            self.assertTrue(store.record_t0_signal(sig))
+            self.assertFalse(store.record_t0_signal(sig))
 
-            res1 = store.backfill_outcomes(3410.0, horizon_seconds=900, max_delay_seconds=300, now_ts=pm_ts)
-            self.assertEqual(res1["trend_expired"], 1)
-            self.assertEqual(res1["trend_updated"], 0)
+            rows = store.get_today_t0_signals()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["code"], "600519")
+            self.assertEqual(rows[0]["action_type"], "buy")
+            self.assertEqual(rows[0]["win_rate"], 93)
+            self.assertIn("5m触及布林下轨", rows[0]["reasons"])
 
-            pm_later = datetime(2026, 12, 17, 13, 22, 0).timestamp()
-            res2 = store.backfill_outcomes(3410.0, horizon_seconds=900, max_delay_seconds=300, now_ts=pm_later)
-            self.assertEqual(res2["news_updated"], 1)
-
-            stats = store.get_stats()
-            self.assertEqual(stats["trend"]["labeled"], 0)
-            self.assertEqual(stats["news"]["labeled"], 1)
-
-            exp = store.export_laya_jsonl(output_path=out_jsonl)
-            self.assertEqual(exp["count"], 1)
-            rec = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
-            self.assertEqual(rec["text"], format_news_prompt("利好正文", "半导体"))
-
-    def test_main_app_cors_and_lifespan_mounts_trainer(self) -> None:
+    def test_main_app_cors_and_lifespan_probes_engines(self) -> None:
         from starlette.middleware.cors import CORSMiddleware
         from unittest import mock
         from fastapi.testclient import TestClient
@@ -366,17 +404,11 @@ class SmokeTests(unittest.TestCase):
         self.assertNotIn("allow_origins", cors_mw[0].kwargs)
         self.assertIn("allow_origin_regex", cors_mw[0].kwargs)
 
-        with mock.patch("app.main.ai_engine.probe", return_value=None), \
-             mock.patch("app.main.laya_client.probe", return_value=None), \
-             mock.patch("app.main.auto_trainer.scheduler_loop") as mock_sched:
-            import asyncio
-
-            async def _noop():
-                await asyncio.sleep(3600)
-
-            mock_sched.side_effect = _noop
+        with mock.patch("app.main.ai_engine.probe", new=mock.AsyncMock(return_value=None)) as mock_ai_probe, \
+             mock.patch("app.main.laya_client.probe", new=mock.AsyncMock(return_value=None)) as mock_laya_probe:
             with TestClient(app):
-                mock_sched.assert_called_once()
+                mock_ai_probe.assert_awaited_once()
+                mock_laya_probe.assert_awaited_once()
 
     def test_intraday_page_blocks_cross_site_embed_and_hides_token(self) -> None:
         """盘中首页无需令牌且会唤醒 Laya：必须拦截外部网页的图片/iframe 触发，且不得跨域可读"""
@@ -420,7 +452,7 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(res_api.status_code, 200)
             self.assertEqual(res_api.headers.get("access-control-allow-origin"), "http://localhost:3000")
             # 含非 ASCII 字符的令牌返回 403 而不是 500（/api/channels/status 本身免令牌，需换需鉴权的接口）
-            res_bad = client.get("/api/learning/stats", headers={"X-Local-Token": b"caf\xe9"})
+            res_bad = client.get("/api/ai/status", headers={"X-Local-Token": b"caf\xe9"})
             self.assertEqual(res_bad.status_code, 403)
 
     def test_fuyao_limit_stats_shared_and_nonempty_timeout_error(self) -> None:
@@ -537,10 +569,10 @@ class SmokeTests(unittest.TestCase):
             with mock.patch.object(manager.primary, "fetch_market_pulse", side_effect=AssertionError("should not call fuyao")):
                 res_bak = asyncio.run(get_fuyao_pulse(force=False))
             self.assertTrue(res_bak["stale"])
-            self.assertIn("仅腾讯+新浪", res_bak["paused_reason"])
+            self.assertIn("仅腾讯财经", res_bak["paused_reason"])
 
             news_prov = BreakingNewsProvider(fuyao_provider=manager.primary, channel_manager=manager)
-            news_prov._cache = (time.monotonic() + 30.0, [{"id": "n1", "ai": {"important": True}}])
+            news_prov._last_items = [{"id": "n1", "ai": {"important": True}}]
             try:
                 with mock.patch.object(manager.primary, "fetch_flash_news", side_effect=AssertionError("should not call fuyao")):
                     news_items = asyncio.run(news_prov.fetch_latest(limit=5, important_only=True))
@@ -575,7 +607,7 @@ class SmokeTests(unittest.TestCase):
             ):
                 res = asyncio.run(get_watchlist(codes="600519", force=True))
             self.assertEqual(len(res["items"]), 1)
-            self.assertEqual(res["channel"], "tencent_sina")
+            self.assertEqual(res["channel"], "tencent")
             self.assertEqual(manager.metrics[manager.backup.name].error_count, before_backup_err)
         finally:
             manager.mode = old_mode
@@ -607,67 +639,259 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(v2["seq"], 2)
         self.assertEqual(v3["seq"], 2)
 
-    def test_backup_market_flow_does_not_fabricate_breakdown(self) -> None:
+    def test_fuyao_news_failure_gracefully_returns_cache_or_empty(self) -> None:
         import asyncio
-        from unittest import mock
-        from app.providers.backup import TencentSinaBackupProvider
+        from app.providers.news import BreakingNewsProvider
 
-        prov = TencentSinaBackupProvider()
-        try:
-            with mock.patch.object(prov, "_fetch_sina_sectors", return_value=[{"netamount": "100000000"}]):
-                res = asyncio.run(prov.fetch_market_flow())
-            s = res["summary"]
-            self.assertEqual(s["main"], 100000000.0)
-            self.assertFalse(s["breakdown_available"])
-            self.assertIsNone(s["super"])
-            self.assertIsNone(s["large"])
-            self.assertIsNone(s["medium"])
-            self.assertIsNone(s["small"])
-        finally:
-            asyncio.run(prov.close())
+        class _FakeFuyao:
+            enabled = True
+
+            async def fetch_flash_news(self, limit: int = 20, important_only: bool = False):
+                raise RuntimeError("fuyao down")
+
+        prov = BreakingNewsProvider(fuyao_provider=_FakeFuyao())
+        self.assertEqual(asyncio.run(prov.fetch_latest(limit=5, important_only=True)), [])
+        prov._last_items = [
+            {"id": "1", "ai": {"important": True}},
+            {"id": "2", "ai": {"important": False}},
+        ]
+        self.assertEqual(len(asyncio.run(prov.fetch_latest(limit=5, important_only=True))), 1)
+        self.assertEqual(len(asyncio.run(prov.fetch_latest(limit=5, important_only=False))), 2)
+        asyncio.run(prov.close())
 
     def test_intraday_local_token_and_host_guard(self) -> None:
         from unittest import mock
         from fastapi.testclient import TestClient
 
-        with mock.patch("app.main.ai_engine.probe", return_value=None), \
-             mock.patch("app.main.laya_client.probe", return_value=None), \
-             mock.patch("app.main.auto_trainer.scheduler_loop"):
+        with mock.patch("app.main.ai_engine.probe", new=mock.AsyncMock(return_value=None)), \
+             mock.patch("app.main.laya_client.probe", new=mock.AsyncMock(return_value=None)):
             with TestClient(app) as client:
                 self.assertEqual(client.get("/api/channels/status").status_code, 200)
-                self.assertEqual(client.get("/api/learning/stats").status_code, 403)
+                self.assertEqual(client.get("/api/ai/status").status_code, 403)
                 self.assertEqual(
-                    client.get("/api/learning/stats", headers={"X-Local-Token": app.state.api_token, "Host": "evil.com"}).status_code,
+                    client.get("/api/ai/status", headers={"X-Local-Token": app.state.api_token, "Host": "evil.com"}).status_code,
                     403,
                 )
                 self.assertEqual(
-                    client.get("/api/learning/stats", headers={"X-Local-Token": app.state.api_token}).status_code,
+                    client.get("/api/ai/status", headers={"X-Local-Token": app.state.api_token}).status_code,
                     200,
                 )
 
-    def test_auto_trainer_state_roundtrip_and_atomic_io_no_tmp_leak(self) -> None:
-        """LayaAutoTrainer 状态持久化与 atomic_write_json 序列化失败不留 .tmp"""
+    def test_atomic_io_no_tmp_leak(self) -> None:
+        """atomic_write_json 序列化失败不留 .tmp"""
         import tempfile
         from pathlib import Path
-        from unittest import mock
-        from app.analytics import auto_trainer as at_mod
         from app.atomic_io import atomic_write_json
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            state_file = tmp_dir / "auto_train_state.json"
-            with mock.patch.object(at_mod, "STATE_FILE", state_file):
-                t1 = at_mod.LayaAutoTrainer(training_store=mock.MagicMock(), laya_client=mock.MagicMock())
-                t1.set_config(enabled=False, schedule_hhmm="16:05")
-                t2 = at_mod.LayaAutoTrainer(training_store=mock.MagicMock(), laya_client=mock.MagicMock())
-                self.assertFalse(t2.enabled)
-                self.assertEqual(t2.schedule_hhmm, "16:05")
-
             bad_target = tmp_dir / "bad.json"
             with self.assertRaises(TypeError):
                 atomic_write_json(bad_target, {"bad": object()})
             self.assertFalse(bad_target.exists())
             self.assertEqual(list(tmp_dir.glob("*.tmp")), [])
+
+    def test_manager_swr_returns_stale_and_refreshes_background(self) -> None:
+        """SWR 软过期窗口内应立即返回旧缓存并在后台静默刷新。"""
+        import asyncio
+
+        mgr = DualChannelManager(cooldown_seconds=60, fail_threshold=2)
+        seq = 0
+
+        async def _fetch(_provider):
+            nonlocal seq
+            seq += 1
+            await asyncio.sleep(0.02)
+            return {"seq": seq}
+
+        async def _run():
+            try:
+                v1, _ = await mgr.execute(
+                    "SWR测试", _fetch, cache_key="swr1", ttl=0.04, stale_ttl=5.0, prefer="backup"
+                )
+                await asyncio.sleep(0.06)
+                v2, _ = await mgr.execute(
+                    "SWR测试", _fetch, cache_key="swr1", ttl=0.04, stale_ttl=5.0, prefer="backup"
+                )
+                await asyncio.sleep(0.06)
+                v3, _ = await mgr.execute(
+                    "SWR测试", _fetch, cache_key="swr1", ttl=5.0, stale_ttl=5.0, prefer="backup"
+                )
+                return v1, v2, v3
+            finally:
+                await mgr.close()
+
+        v1, v2, v3 = asyncio.run(_run())
+        self.assertEqual(v1["seq"], 1)
+        self.assertEqual(v2["seq"], 1)
+        self.assertEqual(v3["seq"], 2)
+
+    def test_manager_timeout_falls_back_to_stale_cache(self) -> None:
+        """单通道刷新超时且存在有效 stale 缓存时应降级返回缓存而不抛错。"""
+        import asyncio
+
+        mgr = DualChannelManager(cooldown_seconds=60, fail_threshold=2)
+        slow_mode = False
+
+        async def _fetch(_provider):
+            if slow_mode:
+                await asyncio.sleep(0.3)
+                return {"val": "new"}
+            return {"val": "cached"}
+
+        async def _run():
+            nonlocal slow_mode
+            try:
+                v1, _ = await mgr.execute(
+                    "超时兜底测试", _fetch, cache_key="to1", ttl=0.05, stale_ttl=5.0, prefer="backup", timeout=0.1
+                )
+                slow_mode = True
+                v2, _ = await mgr.execute(
+                    "超时兜底测试", _fetch, cache_key="to1", ttl=0.05, stale_ttl=5.0, prefer="backup", force=True, timeout=0.05
+                )
+                return v1, v2
+            finally:
+                await mgr.close()
+
+        v1, v2 = asyncio.run(_run())
+        self.assertEqual(v1["val"], "cached")
+        self.assertEqual(v2["val"], "cached")
+
+    def test_news_endpoint_never_calls_laya_and_learning_routes_removed(self) -> None:
+        """新闻接口不再调用 Laya 打分，且 /api/learning/* 路由已全部移除。"""
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        paths = {route.path for route in app.routes}
+        self.assertFalse(any(p.startswith("/api/learning/") for p in paths), paths)
+
+        sample_news = [
+            {
+                "id": "n100",
+                "time": "10:10:00",
+                "title": "测试快讯",
+                "content": "测试正文",
+                "raw_text": "测试正文",
+                "ai": {"important": True, "sentiment": "bull", "label": "偏利多", "sectors": [], "reason": "规则"},
+            }
+        ]
+        client = TestClient(app)
+        headers = {"X-Local-Token": app.state.api_token}
+        with mock.patch("app.main.news_provider.fetch_latest", new=mock.AsyncMock(return_value=sample_news)), \
+             mock.patch("app.main.laya_client.ensure_online", new=mock.AsyncMock(return_value=True)), \
+             mock.patch("app.main.laya_client.decide", new=mock.AsyncMock(side_effect=AssertionError("news must not call laya"))) as mock_decide, \
+             mock.patch("app.main.ai_engine.enrich_news_with_llm", new=mock.AsyncMock(return_value=sample_news)) as mock_enrich:
+            res = client.get("/api/news?limit=10&important_only=true", headers=headers)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertNotIn("learning_stats", body)
+        self.assertNotIn("human_label", body["items"][0])
+        mock_decide.assert_not_called()
+        mock_enrich.assert_awaited_once()
+
+    def test_t0_scan_still_uses_laya_t0_channel(self) -> None:
+        """分时图 5m T+0 扫描接口继续通过 channel='t0' 调用 Laya 模型。"""
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        bars = [
+            {
+                "time": f"10:{i:02d}",
+                "open": 10.0,
+                "high": 10.1,
+                "low": 9.9,
+                "close": 10.0,
+                "volume": 1000.0,
+            }
+            for i in range(30)
+        ]
+        laya_mock_res = {"sentiment": "bull", "label": "偏利多", "confidence": 80, "engine": "Laya (laya_t0)"}
+        client = TestClient(app)
+        headers = {"X-Local-Token": app.state.api_token}
+        with mock.patch("app.main.futures_provider.fetch_index_5m_klines", new=mock.AsyncMock(return_value=("中证1000", bars))), \
+             mock.patch("app.main.futures_provider.fetch_stock_5m_klines", new=mock.AsyncMock(return_value=("贵州茅台", bars))), \
+             mock.patch("app.main.laya_client.ensure_online", new=mock.AsyncMock(return_value=True)), \
+             mock.patch("app.main.laya_client.decide", new=mock.AsyncMock(return_value=laya_mock_res)) as mock_decide, \
+             mock.patch("app.main.training_store.get_today_t0_signals", return_value=[]):
+            res = client.get("/api/t0/scan?index_code=000852&stock_code=600519&watchlist=600519", headers=headers)
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["index_code"], "000852")
+        self.assertNotIn("learning_stats", body)
+        self.assertGreaterEqual(mock_decide.await_count, 1)
+        for call in mock_decide.await_args_list:
+            self.assertEqual(call.kwargs.get("channel"), "t0")
+        self.assertIn("laya_t0", body["im"]["engine"])
+        self.assertIn("laya_t0", body["focus_stock"]["engine"])
+
+    def test_primary_mode_routes_backup_only_capabilities_to_backup(self) -> None:
+        mgr = DualChannelManager(cooldown_seconds=180, fail_threshold=2)
+        mgr.primary.enabled = True
+        mgr.set_mode("primary")
+        self.assertEqual([p.name for p in mgr._get_order("primary")], ["fuyao"])
+        self.assertEqual([p.name for p in mgr._get_order("backup")], ["tencent"])
+
+    def test_dashboard_degrades_gracefully_without_sub_channels(self) -> None:
+        from unittest import mock
+        from fastapi.testclient import TestClient
+
+        idx_breadth = {
+            "indices": [
+                {"code": "000001", "name": "上证指数", "pct": 1.0, "volume": 100.0},
+                {"code": "399001", "name": "深证成指", "pct": 1.2, "volume": 120.0},
+                {"code": "000852", "name": "中证1000", "pct": -0.5, "volume": 80.0},
+            ],
+            "breadth": {"up": 0, "down": 0, "flat": 0, "total": 0, "up_ratio": 50.0, "total_turnover": 1e12, "limit_up": 50, "limit_down": 2, "seal_rate_pct": 82.0, "limit_exact": True},
+        }
+
+        async def _fake_exec(action, fn, cache_key=None, **kwargs):
+            if cache_key == "indices":
+                return idx_breadth, "fuyao"
+            raise RuntimeError("transient error")
+
+        client = TestClient(app)
+        headers = {"X-Local-Token": app.state.api_token}
+        with mock.patch("app.main.manager.execute", side_effect=_fake_exec), \
+             mock.patch("app.main._fetch_top_etfs_safe", new=mock.AsyncMock(return_value=([], "none"))), \
+             mock.patch("app.main._fetch_trend_safe", new=mock.AsyncMock(return_value=({"code": "000852", "name": "中证1000", "pre_close": 0.0, "points": []}, "none"))), \
+             mock.patch("app.main._fetch_stock_ticks_safe", new=mock.AsyncMock(return_value={"ticks": [], "pre_close": 0.0, "source": "none"})), \
+             mock.patch("app.main._get_yesterday_volume_cached", new=mock.AsyncMock(return_value=100.0)):
+            res = client.get("/api/dashboard?index_code=000852&stock_code=600519", headers=headers)
+
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["breadth"]["total"], 3)
+        self.assertEqual(body["breadth"]["up"], 2)
+        self.assertEqual(body["breadth"]["down"], 1)
+        self.assertTrue(body["breadth"]["estimated"])
+        self.assertNotIn("sub_channels", body["channel_status"])
+        self.assertEqual(body["data_sources"]["indices"], "fuyao")
+
+    def test_record_market_flow_series_real_15m_window_and_skip_empty(self) -> None:
+        from datetime import datetime as dt_cls
+        import app.main as main_mod
+
+        today = dt_cls.now().strftime("%Y-%m-%d")
+        old_bucket = main_mod._intraday_flow_points.get(today)
+        try:
+            main_mod._intraday_flow_points[today] = {
+                "10:00": {"time": "10:00", "main": 100.0, "super": 0.0, "large": 0.0, "medium": 0.0, "small": 0.0},
+                "10:10": {"time": "10:10", "main": 200.0, "super": 0.0, "large": 0.0, "medium": 0.0, "small": 0.0},
+                "10:15": {"time": "10:15", "main": 350.0, "super": 0.0, "large": 0.0, "medium": 0.0, "small": 0.0},
+            }
+            # allow_record=False 时不得写入 0.0 归零点
+            out = main_mod._record_market_flow_series(
+                {"summary": {"main": 0.0}, "series": []},
+                allow_record=False,
+            )
+            self.assertEqual(len(out["series"]), 3)
+            self.assertEqual(out["summary"]["recent_15m_delta"], 250.0)
+            self.assertTrue(out["summary"]["has_intraday_series"])
+        finally:
+            if old_bucket is None:
+                main_mod._intraday_flow_points.pop(today, None)
+            else:
+                main_mod._intraday_flow_points[today] = old_bucket
 
 
 if __name__ == "__main__":

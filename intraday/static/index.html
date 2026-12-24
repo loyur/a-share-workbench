@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>A股当日多空走势与资金方向工作台</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20261214a" />
+  <link rel="stylesheet" href="/static/css/style.css?v=20261224a" />
   <script src="/static/js/echarts.min.js"></script>
 </head>
 <body>
@@ -28,10 +28,10 @@
           <span class="dot dot-ok" id="activeChannelDot"></span>
           <span id="activeChannelLabel">主通道初始化...</span>
         </div>
-        <div class="segmented" id="modeSegmented" title="智能混动：同花顺 Fuyao 官方指数/涨跌停/快讯 + 腾讯新浪分时/逐笔/资金">
+        <div class="segmented" id="modeSegmented" title="智能混动：同花顺 Fuyao 官方指数/涨跌停/连板/快讯 + 腾讯财经高速分时/逐笔/ETF">
           <button data-mode="auto" class="active">智能混动</button>
           <button data-mode="primary">同花顺 Fuyao</button>
-          <button data-mode="backup">仅腾讯+新浪</button>
+          <button data-mode="backup">仅腾讯财经</button>
         </div>
         <button id="probeBtn" class="btn btn-ghost" title="立即探测主备双通道连通性与延迟">探测通道</button>
       </div>
@@ -65,7 +65,6 @@
         <div id="newsModalBody" class="news-modal-body"></div>
         <div class="news-modal-foot">
           <div id="newsModalReason" class="news-modal-reason"></div>
-          <div id="newsModalFeedback" class="fb-group"></div>
         </div>
       </div>
     </div>
@@ -140,9 +139,9 @@
         </div>
         <div class="breadth-box">
           <div class="breadth-nums">
-            <span class="up-text">上涨 <strong id="upCount">--</strong></span>
-            <span class="flat-text">平盘 <strong id="flatCount">--</strong></span>
-            <span class="down-text">下跌 <strong id="downCount">--</strong></span>
+            <span class="up-text"><span id="upLabel">上涨</span> <strong id="upCount">--</strong></span>
+            <span class="flat-text"><span id="flatLabel">平盘</span> <strong id="flatCount">--</strong></span>
+            <span class="down-text"><span id="downLabel">下跌</span> <strong id="downCount">--</strong></span>
           </div>
           <div class="breadth-bar">
             <div id="barUp" class="bar-up" style="width: 50%"></div>
@@ -152,25 +151,26 @@
           <div class="breadth-sub" id="breadthSub">
             <span>涨停 <strong id="limitUp" class="up-text">--</strong></span>
             <span>跌停 <strong id="limitDown" class="down-text">--</strong></span>
+            <span>封板率 <strong id="sealRate">--</strong></span>
             <span>风格：<strong id="styleLabel">--</strong></span>
           </div>
         </div>
         <div class="signal-list" id="signalList"></div>
       </div>
 
-      <!-- Capital Flow Structure -->
+      <!-- Broad-ETF Capital Flow Structure -->
       <div class="card">
         <div class="card-header">
-          <span class="card-title">两市主力资金结构</span>
+          <span class="card-title">八大宽基 ETF 资金流向</span>
           <span id="recent15mBadge" class="badge badge-neutral">近15分 --</span>
         </div>
         <div class="flow-kpis">
           <div class="kpi-item">
-            <div class="kpi-label">主力净流入（超大+大单）</div>
+            <div class="kpi-label">宽基合计净申购(估)</div>
             <div class="kpi-value" id="kpiMainFlow">--</div>
           </div>
           <div class="kpi-item">
-            <div class="kpi-label">超大单净流入</div>
+            <div class="kpi-label">整体净买占比</div>
             <div class="kpi-value" id="kpiSuperFlow">--</div>
           </div>
         </div>
@@ -179,14 +179,22 @@
       </div>
     </section>
 
-    <!-- Row 2: Dual Intraday Resonance Charts (IM0 vs Stock/ETF, with fused 5m High-Sell / Low-Buy) -->
+    <!-- Row 2: Dual Intraday Resonance Charts (Core Index vs Stock/ETF, with fused 5m High-Sell / Low-Buy) -->
     <section class="grid-2" id="intradaySection">
-      <!-- Left: Fixed IM Futures Main Contract Intraday -->
+      <!-- Left: Switchable Core Index Intraday -->
       <div class="card intraday-card">
         <div class="card-header intraday-header">
           <div class="header-left-group">
-            <span class="card-title">IM 期指主力 (IM0)</span>
-            <span id="indexTrendSubtitle" class="muted">IM0 加载中...</span>
+            <span class="card-title">核心指数分时</span>
+            <select id="indexTrendSelect" class="select-ctrl select-sm" title="切换左侧核心指数分时与5m信号">
+              <option value="000852" selected>中证1000 (000852)</option>
+              <option value="000001">上证指数 (000001)</option>
+              <option value="399001">深证成指 (399001)</option>
+              <option value="399006">创业板指 (399006)</option>
+              <option value="000688">科创50 (000688)</option>
+              <option value="000300">沪深300 (000300)</option>
+            </select>
+            <span id="indexTrendSubtitle" class="muted">加载中...</span>
           </div>
           <div id="imT0HeaderInfo" class="t0-header-info">
             <span class="badge badge-neutral">5m监控中</span>
@@ -194,10 +202,9 @@
         </div>
         <div class="legend-row">
           <div class="legend-hint">
-            <span class="legend-item"><i class="sw sw-price"></i>IM分时</span>
+            <span class="legend-item"><i class="sw sw-price"></i>指数分时</span>
             <span class="legend-item"><i class="sw sw-avg"></i>均价</span>
-            <span class="legend-item"><i class="sw sw-main"></i>两市主力(亿)</span>
-            <span class="legend-item"><i class="sw sw-super"></i>超大单(亿)</span>
+            <span class="legend-item"><i class="sw sw-main"></i>宽基ETF净流(亿)</span>
           </div>
           <div id="imT0HistoryBar" class="t0-inline-history"></div>
         </div>
@@ -223,8 +230,6 @@
           <div class="legend-hint">
             <span class="legend-item"><i class="sw sw-price"></i>个股分时</span>
             <span class="legend-item"><i class="sw sw-avg"></i>均价</span>
-            <span class="legend-item"><i class="sw sw-main"></i>主力(万)</span>
-            <span class="legend-item"><i class="sw sw-super"></i>超大单(万)</span>
             <span class="legend-item"><i class="sw sw-micro-buy"></i>隐蔽托吸区</span>
             <span class="legend-item"><i class="sw sw-micro-sell"></i>派发砸盘区</span>
             <button id="microToggleBtn" class="micro-toggle active" title="开启/关闭分时图上的逐笔拆单吸筹/派发背离区间与异动打点">逐笔透视：开</button>
@@ -265,56 +270,6 @@
       </div>
     </section>
 
-    <!-- Row 3: Sector Capital Direction -->
-    <section class="card">
-      <div class="card-header">
-        <div class="header-left-group">
-          <span class="card-title">板块资金方向追踪</span>
-          <div class="segmented segmented-sm" id="sectorKindTabs">
-            <button data-kind="industry" class="active">行业板块</button>
-            <button data-kind="concept">概念板块</button>
-          </div>
-        </div>
-        <span class="muted">按当日主力净流入 / 净流出实时排序</span>
-      </div>
-      <div class="grid-2">
-        <div>
-          <div class="subtable-title up-text">主力净流入 TOP 10（进攻方向）</div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>板块</th>
-                  <th class="num">涨跌幅</th>
-                  <th class="num">主力净流入</th>
-                  <th class="num">净占比</th>
-                  <th>领涨股</th>
-                </tr>
-              </thead>
-              <tbody id="sectorInflowBody"></tbody>
-            </table>
-          </div>
-        </div>
-        <div>
-          <div class="subtable-title down-text">主力净流出 TOP 10（撤离方向）</div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>板块</th>
-                  <th class="num">涨跌幅</th>
-                  <th class="num">主力净流出</th>
-                  <th class="num">净占比</th>
-                  <th>领涨股</th>
-                </tr>
-              </thead>
-              <tbody id="sectorOutflowBody"></tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- Row 4: Watchlist + Dual-Channel Telemetry -->
     <section class="grid-2-1">
       <div class="card">
@@ -335,7 +290,7 @@
                 <th class="num">涨跌幅</th>
                 <th class="num">换手率</th>
                 <th class="num">成交额</th>
-                <th class="num">主力净流入</th>
+                <th class="num">外内盘净买(估)</th>
                 <th class="num">净占比</th>
                 <th class="num">操作</th>
               </tr>
@@ -357,6 +312,6 @@
     </section>
   </div>
 
-  <script src="/static/js/app.js?v=20261214b"></script>
+  <script src="/static/js/app.js?v=20261224a"></script>
 </body>
 </html>

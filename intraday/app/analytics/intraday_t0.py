@@ -123,7 +123,6 @@ def analyze_5m_t0_signal(
 
     boll = _compute_boll(closes, 20, 2.0)
     rsi6 = _compute_rsi(closes, 6)
-    rsi6_prev = _compute_rsi(closes[:-1], 6)
     kdj = _compute_kdj(bars, 9)
     macd = _compute_macd(closes)
 

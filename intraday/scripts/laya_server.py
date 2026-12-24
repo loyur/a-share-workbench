@@ -1,14 +1,15 @@
 """
-Dual-Model Local Laya System-1 inference server (Python 3.12 + CUDA RTX 3060 12GB).
-Hosts two independent specialized Laya checkpoints (~2.4GB total VRAM):
-  - `news` channel: models/laya_active (or models/laya_base) -> 7x24 breaking news sentiment
-  - `t0`   channel: models/laya_t0     (or models/laya_base) -> 5m K-line High-Sell / Low-Buy
+Local Laya System-1 inference server for intraday 5-minute K-line T+0 signals
+(Python 3.12 + CUDA RTX 3060 12GB).
+Hosts the specialized T+0 checkpoint:
+  - models/laya_t0 (fallback: models/laya_base -> convaiinnovations/laya)
 Listens on http://127.0.0.1:8790.
 """
 from __future__ import annotations
 
 import gc
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List
@@ -18,7 +19,8 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import torch
 import uvicorn
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import JSONResponse
 from laya import Agent
 from pydantic import BaseModel
 
@@ -32,36 +34,33 @@ if torch.cuda.is_available():
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE_MODEL_DIR = ROOT / "models" / "laya_base"
-NEWS_ACTIVE_DIR = ROOT / "models" / "laya_active"
 T0_ACTIVE_DIR = ROOT / "models" / "laya_t0"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 EN_TO_ZH = {"Bullish": "利多", "Neutral": "震荡中性", "Bearish": "利空"}
 EN_CHOICES = ["Bullish", "Neutral", "Bearish"]
-NEWS_INSTRUCTIONS = "Classify the short-term A-share stock market sentiment of this Chinese market state or breaking news."
 T0_INSTRUCTIONS = (
     "Classify this 5-minute K-line technical state for short-term intraday T+0 trading: "
     "Bullish means low-buy opportunity, Bearish means high-sell opportunity, Neutral means hold/wait."
 )
 
 _lock = threading.Lock()
-_agents: Dict[str, Agent] = {}
-_names: Dict[str, str] = {}
+_agent: Agent | None = None
+_model_name: str = ""
 
 
-def _resolve_dir(channel: str) -> tuple[str, str]:
-    if channel == "t0" and T0_ACTIVE_DIR.exists():
+def _resolve_model_dir() -> tuple[str, str]:
+    if T0_ACTIVE_DIR.exists():
         return str(T0_ACTIVE_DIR), "laya_t0"
-    if channel == "news" and NEWS_ACTIVE_DIR.exists():
-        return str(NEWS_ACTIVE_DIR), "laya_news_active"
     if BASE_MODEL_DIR.exists():
         return str(BASE_MODEL_DIR), "laya-multilingual-base"
     return "convaiinnovations/laya", "laya-multilingual"
 
 
-def _load_channel(channel: str) -> None:
-    path_str, label = _resolve_dir(channel)
-    print(f"[Laya Server] Loading [{channel}] from {path_str} on {DEVICE} ...")
+def _load_t0_model() -> None:
+    global _agent, _model_name
+    path_str, label = _resolve_model_dir()
+    print(f"[Laya Server] Loading [t0] from {path_str} on {DEVICE} ...")
     if path_str == "convaiinnovations/laya":
         ag = Agent(path_str, subfolder="multilingual", device=DEVICE)
     else:
@@ -74,77 +73,88 @@ def _load_channel(channel: str) -> None:
                 inner.to(dtype=torch.bfloat16)
         except Exception:
             pass
-    _agents[channel] = ag
-    _names[channel] = label
+    _agent = ag
+    _model_name = label
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
 
 
-def _init_all() -> None:
-    _load_channel("news")
-    # Only allocate a second model in VRAM if models/laya_t0 exists; otherwise share base pointer
-    if T0_ACTIVE_DIR.exists():
-        _load_channel("t0")
-    else:
-        _agents["t0"] = _agents["news"]
-        _names["t0"] = _names["news"] + "(shared)"
+_load_t0_model()
+print(f"[Laya Server] Ready on http://127.0.0.1:8790 | model={_model_name} | device={DEVICE}")
+
+app = FastAPI(title="Local Laya T+0 Decision Server")
+
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$")
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
 
 
-_init_all()
-print(f"[Laya Server] Ready on http://127.0.0.1:8790 | models={_names} | device={DEVICE}")
+def _extract_host_name(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[: end + 1] if end != -1 else h
+    return h.split(":", 1)[0]
 
-app = FastAPI(title="Dual-Model Local Laya Decision Server")
+
+@app.middleware("http")
+async def _local_security_middleware(request: Request, call_next):
+    host = _extract_host_name(request.headers.get("host", ""))
+    if host and host not in _ALLOWED_HOSTS:
+        return JSONResponse({"detail": "禁止访问非本地 Host"}, status_code=403)
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and not _LOCAL_ORIGIN_RE.match(origin):
+        return JSONResponse({"detail": "禁止非本地 Origin 跨域请求"}, status_code=403)
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return JSONResponse({"detail": "禁止跨站请求本地 Laya 服务"}, status_code=403)
+    return await call_next(request)
 
 
 class DecideRequest(BaseModel):
     text: str
-    question: str
+    question: str = "5m T0 decision"
     choices: List[str] = ["利多", "震荡中性", "利空"]
-    channel: str = "news"  # "news" | "t0"
+    channel: str = "t0"
 
 
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "checkpoint": f"news:{_names.get('news')} | t0:{_names.get('t0')}",
-        "models": _names,
+        "checkpoint": _model_name,
+        "model": _model_name,
+        "models": {"t0": _model_name},
         "device": DEVICE,
     }
 
 
 @app.post("/reload")
-def reload_model(channel: str = Query("all", description="news | t0 | all")) -> Dict[str, Any]:
-    """Thread-safe hot-reload for news, t0, or both channels with explicit CUDA VRAM cleanup."""
+def reload_model(channel: str = Query("t0", description="Retained for compatibility; always reloads t0")) -> Dict[str, Any]:
+    """Thread-safe hot-reload for the T+0 model with explicit CUDA VRAM cleanup."""
+    global _agent
     with _lock:
-        targets = ["news", "t0"] if channel == "all" else [channel]
-        for ch in targets:
-            if ch in _agents:
-                old = _agents.pop(ch)
-                if old not in _agents.values():
-                    del old
+        if _agent is not None:
+            old = _agent
+            _agent = None
+            del old
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        for ch in targets:
-            if ch == "t0" and not T0_ACTIVE_DIR.exists() and "news" in _agents:
-                _agents["t0"] = _agents["news"]
-                _names["t0"] = _names["news"] + "(shared)"
-            else:
-                _load_channel(ch)
-    return {"status": "reloaded", "models": _names, "device": DEVICE}
+        _load_t0_model()
+    return {"status": "reloaded", "model": _model_name, "models": {"t0": _model_name}, "device": DEVICE}
 
 
 @app.post("/decide")
 def decide(req: DecideRequest) -> Dict[str, Any]:
-    ch = "t0" if req.channel == "t0" else "news"
     map_back = req.choices == ["利多", "震荡中性", "利空"]
     use_choices = EN_CHOICES if map_back else req.choices
-    use_instr = (T0_INSTRUCTIONS if ch == "t0" else NEWS_INSTRUCTIONS) if map_back else req.question
+    use_instr = T0_INSTRUCTIONS if map_back else req.question
 
     with _lock:
-        ag = _agents.get(ch) or _agents["news"]
-        raw = ag.decide(
+        assert _agent is not None
+        raw = _agent.decide(
             req.text,
             questions={
                 "direction": {
@@ -180,7 +190,7 @@ def decide(req: DecideRequest) -> Dict[str, Any]:
         "choice": choice,
         "confidence": round(conf, 4),
         "probs": probs,
-        "model": _names.get(ch, "laya"),
+        "model": _model_name or "laya_t0",
     }
 
 

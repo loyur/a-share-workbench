@@ -462,6 +462,10 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 extra_m.append(f'<span>5日主力 {_fmt_flow_html(w.get("main_net_flow_5d_wan"))}</span>')
             if w.get("pos_20d_pct") is not None:
                 extra_m.append(f'<span>20日分位 <strong>{fmt_num(w.get("pos_20d_pct"), 1)}%</strong></span>')
+            if w.get("vwap_20d") is not None:
+                bv = w.get("bias_vwap20_pct")
+                bv_html = f' <span class="{pct_cls(bv)}">({fmt_pct(bv)})</span>' if bv is not None else ""
+                extra_m.append(f'<span>20日均成本 <strong>{fmt_num(w.get("vwap_20d"))}</strong>{bv_html}</span>')
             if w.get("alpha_vs_median_pct") is not None:
                 extra_m.append(f'<span>超额 <strong class="{pct_cls(w.get("alpha_vs_median_pct"))}">{fmt_pct(w.get("alpha_vs_median_pct"))}</strong></span>')
             if w.get("ma_alignment"):
@@ -701,7 +705,6 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
     .stock-code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--text-muted); margin-left: 6px; font-weight: 600; }}
     .stock-metrics {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-muted); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; font-variant-numeric: tabular-nums; }}
     .stock-body {{ font-size: 13.5px; }}
-    .stock-risk {{ font-size: 12.5px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 7px 10px; margin-top: auto; }}
     .stock-tech {{ font-size: 13px; line-height: 1.55; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }}
     .trend-prob-box {{ margin-top: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }}
     .prob-head {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; }}
@@ -717,7 +720,6 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
     .prob-note {{ font-size: 12px; color: var(--text-muted); line-height: 1.45; }}
     .wl-user-note {{ font-size: 12px; color: var(--text-muted); background: var(--surface); border-left: 3px solid var(--accent); padding: 4px 9px; border-radius: 0 6px 6px 0; }}
     .wl-levels {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-muted); background: var(--surface); border: 1px dashed var(--border); border-radius: 7px; padding: 5px 9px; font-variant-numeric: tabular-nums; }}
-    .wl-ai-sections {{ display: flex; flex-direction: column; gap: 4px; }}
     .float-ok {{ font-size: 12px; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 7px; padding: 5px 9px; }}
     .float-warn {{ font-size: 12px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 7px; padding: 5px 9px; font-weight: 600; }}
     .alert-tp {{ font-size: 12px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 5px 9px; font-weight: 600; }}
@@ -1015,8 +1017,13 @@ def render_markdown(data: dict[str, Any], analysis: dict[str, Any], has_analysis
         prob_part = f" **预期走势概率**：上涨 {p['up']}% / 震荡 {p['sideways']}% / 下跌 {p['down']}%" if p else ""
         if p and wc.get("trend_note"):
             prob_part += f"（{wc['trend_note']}）"
+        vwap_part = (
+            f"，20日均成本 {fmt_num(w['vwap_20d'])}（{fmt_pct(w.get('bias_vwap20_pct'))}）"
+            if w.get("vwap_20d") is not None
+            else ""
+        )
         lines.append(
-            f"- {tag_part}**{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{mf_part}{pnl_part}{alert_part}。{lvl_part}**技术分析**：{tech_txt}{prob_part}"
+            f"- {tag_part}**{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{vwap_part}{mf_part}{pnl_part}{alert_part}。{lvl_part}**技术分析**：{tech_txt}{prob_part}"
         )
 
     lines += ["", "## 六、历史推荐跟踪与前日预判复盘", ""]
@@ -1166,21 +1173,43 @@ def _launch_via_explorer(exe: str, args: list[str], cwd: Path) -> bool:
 def open_desktop_workbench(date_iso: str):
     """优先唤醒或启动独立桌面应用，失败时才回退浏览器"""
     if DESKTOP_STATE_PATH.exists():
+        port = 0
+        token = ""
+        alive = False
         try:
             st = json.loads(DESKTOP_STATE_PATH.read_text(encoding="utf-8"))
             port = int(st.get("port") or 0)
+            token = str(st.get("token") or "")
             if port > 0:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=1.2) as hr:
+                    alive = hr.status == 200
+        except Exception:
+            alive = False
+
+        if alive and port > 0:
+            try:
+                headers = {"X-Local-Token": token} if token else {}
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/api/focus?tab=review&date={urllib.parse.quote(date_iso)}",
                     data=b"",
+                    headers=headers,
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=2.5) as resp:
                     if resp.status == 200:
                         print(f"OK: focused desktop workbench (http://127.0.0.1:{port}/?tab=review&date={date_iso})")
                         return
-        except Exception:
-            pass
+                print(f"WARN: desktop workbench alive on port {port} but /api/focus failed", file=sys.stderr)
+                return
+            except Exception as exc:
+                if hasattr(exc, "close"):
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                print(f"WARN: desktop workbench alive on port {port} but /api/focus failed: {exc}", file=sys.stderr)
+                return
+
         try:
             DESKTOP_STATE_PATH.unlink(missing_ok=True)
         except Exception:

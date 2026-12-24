@@ -25,6 +25,7 @@ DEFAULT_AI_CONFIG: dict[str, Any] = {
     "ollama_base_url": "http://127.0.0.1:11434",
     "ollama_model": "",
     "timeout_sec": 45,
+    "full_review_timeout_sec": None,
 }
 
 
@@ -80,6 +81,14 @@ def load_ai_config(
         ai_cfg["timeout_sec"] = max(10, min(180, int(ai_cfg.get("timeout_sec") or default_timeout)))
     except Exception:
         ai_cfg["timeout_sec"] = default_timeout
+    raw_full_to = ai_cfg.get("full_review_timeout_sec")
+    if raw_full_to in (None, ""):
+        ai_cfg["full_review_timeout_sec"] = None
+    else:
+        try:
+            ai_cfg["full_review_timeout_sec"] = max(10, min(240, int(raw_full_to)))
+        except Exception:
+            ai_cfg["full_review_timeout_sec"] = None
     return ai_cfg
 
 
@@ -166,6 +175,7 @@ def build_openai_request(
     *,
     temperature: float = 0.25,
     max_tokens: int | None = None,
+    disable_thinking: bool = False,
 ) -> tuple[str, dict[str, str], dict[str, Any], str]:
     api_key = str(cfg.get("openai_api_key") or "").strip()
     if not api_key:
@@ -185,6 +195,8 @@ def build_openai_request(
     }
     if max_tokens is not None:
         body["max_tokens"] = int(max_tokens)
+    if disable_thinking and ("deepseek.com" in base.lower() or model.lower().startswith("deepseek")):
+        body["thinking"] = {"type": "disabled"}
     return url, headers, body, model
 
 

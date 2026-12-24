@@ -68,12 +68,12 @@ def _sample_day_data(date_iso: str = "2026-12-16") -> dict:
         "picks_backtest": [],
         "watchlist": [
             {
-                "input": "酷特智能 300840 成本21.17 100%",
+                "input": "贵州茅台 600519 成本1500 50%",
                 "matched": True,
-                "ts_code": "300840.SZ",
-                "symbol": "300840",
-                "name": "酷特智能",
-                "industry": "服饰",
+                "ts_code": "600519.SH",
+                "symbol": "600519",
+                "name": "贵州茅台",
+                "industry": "白酒",
                 "trade_date": date_iso.replace("-", ""),
                 "close": 14.57,
                 "pct_chg": 0.21,
@@ -106,12 +106,12 @@ def _sample_day_data(date_iso: str = "2026-12-16") -> dict:
                 "upcoming_floats": [],
             },
             {
-                "input": "绿岛风 301043 止损35",
+                "input": "宁德时代 300750 止损35",
                 "matched": True,
-                "ts_code": "301043.SZ",
-                "symbol": "301043",
-                "name": "绿岛风",
-                "industry": "通用设备",
+                "ts_code": "300750.SZ",
+                "symbol": "300750",
+                "name": "宁德时代",
+                "industry": "电池",
                 "trade_date": date_iso.replace("-", ""),
                 "close": 34.2,
                 "pct_chg": -3.1,
@@ -206,9 +206,9 @@ class WatchlistAiTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_extract_json_payload(self) -> None:
-        raw = '<think>分析中...</think>\n```json\n{"watchlist_comments": [{"symbol": "300840", "status_tag": "多头排列"}]}\n```'
+        raw = '<think>分析中...</think>\n```json\n{"watchlist_comments": [{"symbol": "600519", "status_tag": "多头排列"}]}\n```'
         parsed = watchlist_ai._extract_json_payload(raw)
-        self.assertEqual(parsed["watchlist_comments"][0]["symbol"], "300840")
+        self.assertEqual(parsed["watchlist_comments"][0]["symbol"], "600519")
 
     def test_normalize_trend_prob(self) -> None:
         fb = {"up": 35, "sideways": 40, "down": 25}
@@ -261,7 +261,7 @@ class WatchlistAiTests(unittest.TestCase):
         ana_obj["market_headline"] = "测试大盘定调"
         ana_path.write_text(json.dumps(ana_obj, ensure_ascii=False), encoding="utf-8")
 
-        res_one = watchlist_ai.generate_watchlist_comments(date_iso, symbols=["301043"], provider_override="rule", rerender=False)
+        res_one = watchlist_ai.generate_watchlist_comments(date_iso, symbols=["300750"], provider_override="rule", rerender=False)
         self.assertEqual(res_one["count"], 1)
         ana_after = json.loads(ana_path.read_text(encoding="utf-8"))
         self.assertEqual(ana_after["market_headline"], "测试大盘定调")
@@ -290,7 +290,7 @@ class WatchlistAiTests(unittest.TestCase):
         ana = {
             "market_headline": "测试",
             "watchlist_comments": [
-                {"symbol": "300840", "status_tag": "均线多头", "comment": "旧版点评", "suggestion": "旧版建议", "risk_points": "旧版风险"},
+                {"symbol": "600519", "status_tag": "均线多头", "comment": "旧版点评", "suggestion": "旧版建议", "risk_points": "旧版风险"},
                 watchlist_ai._generate_rule_comment(day["watchlist"][1], day, "2026-12-16 20:00:00"),
             ],
         }
@@ -340,7 +340,7 @@ class WatchlistAiTests(unittest.TestCase):
             self.assertEqual(r_ai.json()["count"], 2)
             self.assertTrue(mock_render.called)
 
-        r_search = client.get("/api/search?q=绿岛风")
+        r_search = client.get("/api/search?q=宁德时代")
         self.assertEqual(r_search.status_code, 200)
         sources = [x["source"] for x in r_search.json()["results"]]
         self.assertIn("自选点评", sources)
@@ -364,23 +364,41 @@ class WatchlistAiTests(unittest.TestCase):
         self.assertEqual(item2["headline"], "新大盘定调")
 
         # 测试 /api/stocks/search 缓存命中及文件更新后刷新
-        sb_p.write_text(json.dumps({"rows": [{"symbol": "300840", "name": "酷特智能", "industry": "服饰"}]}, ensure_ascii=False), encoding="utf-8")
+        sb_p.write_text(json.dumps({"rows": [{"symbol": "600519", "name": "贵州茅台", "industry": "白酒"}]}, ensure_ascii=False), encoding="utf-8")
         app = server.create_app()
         client = TestClient(app, headers={"X-Local-Token": app.state.api_token})
-        self.assertEqual(len(client.get("/api/stocks/search?q=300840").json()["items"]), 1)
+        self.assertEqual(len(client.get("/api/stocks/search?q=600519").json()["items"]), 1)
         sb_p.write_text(
             json.dumps(
                 {
                     "rows": [
-                        {"symbol": "300840", "name": "酷特智能", "industry": "服饰"},
-                        {"symbol": "301043", "name": "绿岛风", "industry": "通用设备"},
+                        {"symbol": "600519", "name": "贵州茅台", "industry": "白酒"},
+                        {"symbol": "300750", "name": "宁德时代", "industry": "电池"},
                     ]
                 },
                 ensure_ascii=False,
             ),
             encoding="utf-8",
         )
-        self.assertEqual(len(client.get("/api/stocks/search?q=绿岛风").json()["items"]), 1)
+        self.assertEqual(len(client.get("/api/stocks/search?q=宁德时代").json()["items"]), 1)
+
+    def test_large_watchlist_batches_llm_calls(self) -> None:
+        date_iso = "2026-12-16"
+        day = _sample_day_data(date_iso)
+        base_wl = day["watchlist"][0]
+        day["watchlist"] = [
+            {**base_wl, "symbol": f"6005{i:02d}", "ts_code": f"6005{i:02d}.SH", "name": f"测试股{i}"}
+            for i in range(10)
+        ]
+        (self.data_dir / f"{date_iso}.json").write_text(json.dumps(day, ensure_ascii=False), encoding="utf-8")
+
+        def _fake_llm(_sys, _usr, provider_override=None):
+            return {"watchlist_comments": []}, "OpenAI兼容 (mock)", None
+
+        with mock.patch.object(watchlist_ai, "call_configured_llm", side_effect=_fake_llm) as mock_llm:
+            res = watchlist_ai.generate_watchlist_comments(date_iso, rerender=False)
+        self.assertEqual(mock_llm.call_count, 2)
+        self.assertEqual(res["count"], 10)
 
     def test_gemini_uses_header_and_sanitizes_levels_and_atomic_write(self) -> None:
         captured: dict = {}

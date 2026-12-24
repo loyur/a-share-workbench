@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -21,7 +19,6 @@ except ImportError:  # 盘中目录被单独部署且缺少根目录 llm_client.
     llm_client = None  # type: ignore[assignment]
 
 CONFIG_CANDIDATES = (ROOT.parent / "config.json", ROOT / "config.json")
-VALID_PROVIDERS = tuple(getattr(llm_client, "VALID_PROVIDERS", ()))
 
 
 def _extract_json_block(text: str) -> Any:
@@ -68,7 +65,6 @@ class LocalAIEngine:
         self.last_error: str | None = None
         self.advice_history: List[Dict[str, Any]] = []
         self._news_ai_cache: Dict[str, Dict[str, Any]] = {}
-        self._t0_ai_cache: Dict[str, Dict[str, Any]] = {}
         self._cfg_cache: Dict[str, Any] = {}
         self._cfg_mtime: float = -1.0
         self._client = httpx.AsyncClient(timeout=28.0)
@@ -269,13 +265,25 @@ class LocalAIEngine:
         max_tokens: int = 500,
     ) -> Tuple[str, str]:
         url, headers, body, model = llm_client.build_openai_request(
-            cfg, system_prompt, user_prompt, temperature=0.2, max_tokens=max_tokens
+            cfg,
+            system_prompt,
+            user_prompt,
+            temperature=0.2,
+            max_tokens=max_tokens,
+            disable_thinking=True,
         )
         timeout = llm_client.resolve_timeout(cfg, default_sec=25.0, max_sec=CLOUD_CALL_MAX_SEC)
         resp = await self._client.post(url, headers=headers, json=body, timeout=timeout)
-        if resp.status_code == 400 and "response_format" in resp.text:
-            body.pop("response_format", None)
-            resp = await self._client.post(url, headers=headers, json=body, timeout=timeout)
+        if resp.status_code == 400:
+            changed = False
+            if "thinking" in resp.text and "thinking" in body:
+                body.pop("thinking", None)
+                changed = True
+            if "response_format" in resp.text and "response_format" in body:
+                body.pop("response_format", None)
+                changed = True
+            if changed:
+                resp = await self._client.post(url, headers=headers, json=body, timeout=timeout)
         resp.raise_for_status()
         text = llm_client.parse_openai_response(resp.json())
         return text, f"云端LLM ({model})"
@@ -344,17 +352,24 @@ class LocalAIEngine:
             confidence = min(90, int(70 + (30 - adj_score) * 0.8))
 
         vol_desc = forecast.get("label", "量能平稳")
-        etf_desc = f"五大宽基ETF估算净申购 {etf_net_yi:+.1f}亿"
+        etf_desc = f"八大宽基ETF估算净申购 {etf_net_yi:+.1f}亿"
         summary = (
-            f"多空分 {score:.1f}，{vol_desc}，两市主力 {main_yi:+.1f}亿"
+            f"多空分 {score:.1f}，{vol_desc}，资金净流 {main_yi:+.1f}亿"
             f"（近15分 {recent15_yi:+.1f}亿），{etf_desc}。"
             f"突发重要快讯利多{bull_news}条/利空{bear_news}条，综合倾向【{stance}】。"
         )
-        focus = f"优先跟踪主力净流入主线：{'、'.join(top_in) or '核心宽基权重'}；风格偏向{analysis.get('style', {}).get('label', '均衡')}。"
-        risk = (
-            f"规避资金撤离方向（{'、'.join(top_out) or '弱势板块'}）"
-            + ("，短线涨幅偏大忌盲目追高。" if adj_score >= 72 else "，留意午后量能能否持续承接。")
-        )
+        style_label = analysis.get("style", {}).get("label", "均衡")
+        if top_in:
+            focus = f"优先跟踪资金净流入方向：{'、'.join(top_in)}；风格偏向{style_label}。"
+        else:
+            focus = f"优先关注宽基 ETF 净申购居前方向与{style_label}结构机会。"
+        if top_out:
+            risk = (
+                f"规避资金撤离方向（{'、'.join(top_out)}）"
+                + ("，短线涨幅偏大忌盲目追高。" if adj_score >= 72 else "，留意午后量能能否持续承接。")
+            )
+        else:
+            risk = "短线涨幅偏大忌盲目追高，留意午后量能能否持续承接。" if adj_score >= 72 else "留意午后量能与封板率变化，控制追高节奏。"
 
         return {
             "time": datetime.now().strftime("%H:%M:%S"),
@@ -399,16 +414,17 @@ class LocalAIEngine:
                     "stance_type(bull/neutral/bear), confidence(50-95整数), "
                     "summary(60字内核心判断), focus(40字内关注方向), risk(40字内风险提示)。"
                 )
+                sector_line = f"主力流入行业:{top_in} | 流出行业:{top_out}\n" if (top_in or top_out) else ""
                 user_prompt = (
                     f"时间:{snapshot.get('timestamp')} | 状态:{snapshot.get('session',{}).get('label')}\n"
                     f"多空分:{analysis.get('score')}({analysis.get('regime')}) | 风格:{analysis.get('style',{}).get('label')}\n"
-                    f"广度:涨{snapshot.get('breadth',{}).get('up')}/跌{snapshot.get('breadth',{}).get('down')} | 量能:{forecast.get('label')}\n"
-                    f"两市主力:{flow.get('main',0)/1e8:+.1f}亿(近15分{flow.get('recent_15m_delta',0)/1e8:+.1f}亿)\n"
-                    f"五大宽基ETF:{etf_brief}\n"
-                    f"主力流入行业:{top_in} | 流出行业:{top_out}\n"
+                    f"广度:红{snapshot.get('breadth',{}).get('up')}/绿{snapshot.get('breadth',{}).get('down')} | 量能:{forecast.get('label')}\n"
+                    f"宽基资金净流:{flow.get('main',0)/1e8:+.1f}亿(近15分{flow.get('recent_15m_delta',0)/1e8:+.1f}亿)\n"
+                    f"八大宽基ETF:{etf_brief}\n"
+                    f"{sector_line}"
                     f"最新重要快讯:\n{news_brief or '无'}"
                 )
-                raw, engine_label = await self._call_llm(sys_prompt, user_prompt, max_tokens=420)
+                raw, engine_label = await self._call_llm(sys_prompt, user_prompt, max_tokens=600)
                 parsed = _extract_json_block(raw)
                 advice = {
                     "time": datetime.now().strftime("%H:%M:%S"),
@@ -479,48 +495,3 @@ class LocalAIEngine:
             if cached:
                 n["ai"] = cached
         return news_items
-
-    async def decide_t0_signal(
-        self,
-        code: str,
-        name: str,
-        state_text: str,
-        bar_key: str,
-    ) -> Dict[str, Any] | None:
-        """使用统一云端 LLM 对 5 分钟 T+0 状态做短线确认（同根 5m K 线内缓存命中不重复请求）"""
-        if not (self.enabled and (self.has_cloud_llm() or (self.ollama_online and self.model))):
-            return None
-
-        cache_key = f"{code}:{bar_key}"
-        if cache_key in self._t0_ai_cache:
-            return dict(self._t0_ai_cache[cache_key])
-
-        try:
-            sys_prompt = (
-                "你是A股5分钟T+0量化辅助决策器。根据给定5分钟K线量价技术状态判断短线方向倾向。"
-                '只输出严格JSON：{"choice": "利多"|"震荡中性"|"利空", "confidence": 55到92整数}。'
-            )
-            user_prompt = f"标的：{name}({code})\n{state_text}"
-            raw, engine_label = await self._call_llm(sys_prompt, user_prompt, max_tokens=120)
-            parsed = _extract_json_block(raw)
-            choice = str(parsed.get("choice", "震荡中性"))
-            conf = max(50, min(95, int(parsed.get("confidence", 65))))
-            if choice == "利多":
-                sent, label = ("bull_strong" if conf >= 75 else "bull"), ("重大利多" if conf >= 75 else "偏利多")
-            elif choice == "利空":
-                sent, label = ("bear_strong" if conf >= 75 else "bear"), ("重大利空" if conf >= 75 else "偏利空")
-            else:
-                sent, label = "neutral", "中性观察"
-            res = {
-                "sentiment": sent,
-                "label": label,
-                "confidence": conf,
-                "engine": engine_label,
-            }
-            if len(self._t0_ai_cache) >= 200:
-                for k in list(self._t0_ai_cache.keys())[:60]:
-                    self._t0_ai_cache.pop(k, None)
-            self._t0_ai_cache[cache_key] = dict(res)
-            return res
-        except Exception:
-            return None

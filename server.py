@@ -29,7 +29,8 @@ from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -41,6 +42,7 @@ from common import (
     INTRADAY_DIR,
     MARKET_DAY_CACHE_DIR,
     NOTES_DIR,
+    WATCHLIST_LOCK_PATH,
     WATCHLIST_PATH,
     WEB_DIR,
     FileRunLock,
@@ -112,6 +114,16 @@ class _ApiOnlyCors(CORSMiddleware):
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and not str(scope.get("path") or "").startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
+class _SafeGZipMiddleware(GZipMiddleware):
+    """跳过 SSE /stream 响应，避免 gzip 缓冲实时日志流"""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and str(scope.get("path") or "").endswith("/stream"):
             await self.app(scope, receive, send)
             return
         await super().__call__(scope, receive, send)
@@ -267,21 +279,28 @@ def _run_subprocess_with_timeout(
     reader = threading.Thread(target=_drain_stdout, daemon=True)
     reader.start()
     try:
-        rc = proc.wait(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
-        append_log(f"TIMEOUT: 命令超过 {int(timeout_sec)}s，已强制终止: {' '.join(cmd)}")
         try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5.0)
-        except Exception:
-            pass
+            rc = proc.wait(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            append_log(f"TIMEOUT: 命令超过 {int(timeout_sec)}s，已强制终止: {' '.join(cmd)}")
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+            reader.join(timeout=2.0)
+            raise TimeoutError(f"命令超时（>{int(timeout_sec)}s）: {' '.join(cmd)}")
         reader.join(timeout=2.0)
-        raise TimeoutError(f"命令超时（>{int(timeout_sec)}s）: {' '.join(cmd)}")
-    reader.join(timeout=2.0)
-    return int(rc)
+        return int(rc)
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
 
 
 def _validate_date(date_iso: str) -> str:
@@ -299,64 +318,101 @@ def _read_json(path: Path) -> Any:
         return None
 
 
+_HIST_CHART_CACHE: dict[tuple[str, str], tuple[tuple[tuple[str, int, int], ...], Any]] = {}
+
+
+def _files_sig(files: list[Path]) -> tuple[tuple[str, int, int], ...]:
+    sig: list[tuple[str, int, int]] = []
+    for p in files:
+        try:
+            st = p.stat()
+            sig.append((p.stem, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    return tuple(sig)
+
+
 def _enrich_historical_charts(date_iso: str, data: dict[str, Any]) -> dict[str, Any]:
-    """若历史 JSON 缺少情绪周期或热力图，尝试从 cache/ 截至该日动态拼装"""
+    """若历史 JSON 缺少情绪周期或热力图，尝试从 cache/ 截至该日动态拼装（带 mtime 缓存）"""
     date_compact = date_iso.replace("-", "")
     if not data.get("sentiment_series_20d") and MARKET_DAY_CACHE_DIR.exists():
         files = sorted(p for p in MARKET_DAY_CACHE_DIR.glob("????????.json") if p.stem <= date_compact)[-20:]
-        series = []
-        for p in files:
-            obj = _read_json(p)
-            if obj:
-                series.append(obj)
+        sig = _files_sig(files)
+        cache_key = ("sentiment", date_compact)
+        with _SERVER_CACHE_LOCK:
+            cached = _HIST_CHART_CACHE.get(cache_key)
+        if cached and cached[0] == sig:
+            series = cached[1]
+        else:
+            series = []
+            for p in files:
+                obj = _read_json(p)
+                if obj:
+                    series.append(obj)
+            with _SERVER_CACHE_LOCK:
+                if len(_HIST_CHART_CACHE) >= 64:
+                    _HIST_CHART_CACHE.clear()
+                _HIST_CHART_CACHE[cache_key] = (sig, series)
         if series:
             data["sentiment_series_20d"] = series
 
     if not data.get("theme_heatmap_10d") and DC_INDEX_CACHE_DIR.exists():
         files = sorted(p for p in DC_INDEX_CACHE_DIR.glob("????????.json") if p.stem <= date_compact)[-10:]
         if files:
-            open_10d = [p.stem for p in files]
-            day_map: dict[str, dict[str, Any]] = {}
-            tracker: dict[str, dict[str, Any]] = {}
-            for p in files:
-                d = p.stem
-                c_list = _read_json(p) or []
-                day_map[d] = {c["ts_code"]: c for c in c_list}
-                top20 = {c["ts_code"] for c in c_list[:20]}
-                for c in c_list:
-                    code = c["ts_code"]
-                    rec = tracker.setdefault(
-                        code,
-                        {"ts_code": code, "name": c["name"], "compound": 1.0, "hits_10d": 0, "today_pct": None},
-                    )
-                    pct = float(c.get("pct_change") or 0)
-                    rec["compound"] *= 1.0 + pct / 100.0
-                    if code in top20:
-                        rec["hits_10d"] += 1
-                    if d == open_10d[-1]:
-                        rec["today_pct"] = round(pct, 2)
-            ranked = sorted(tracker.values(), key=lambda x: (x["hits_10d"] * 2.5 + (x["compound"] - 1.0) * 100.0), reverse=True)[:15]
-            ranked.sort(key=lambda x: (x["compound"] - 1.0), reverse=True)
-            data["theme_heatmap_10d"] = {
-                "dates": [f"{d[4:6]}-{d[6:8]}" for d in open_10d],
-                "full_dates": [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in open_10d],
-                "themes": [
-                    {
-                        "ts_code": r["ts_code"],
-                        "name": r["name"],
-                        "hits_10d": r["hits_10d"],
-                        "cum_10d_pct": round((r["compound"] - 1.0) * 100.0, 2),
-                        "today_pct": r["today_pct"],
-                        "values": [
-                            round(float(day_map[d][r["ts_code"]]["pct_change"]), 2)
-                            if r["ts_code"] in day_map[d] and day_map[d][r["ts_code"]].get("pct_change") is not None
-                            else None
-                            for d in open_10d
-                        ],
-                    }
-                    for r in ranked
-                ],
-            }
+            sig = _files_sig(files)
+            cache_key = ("heatmap", date_compact)
+            with _SERVER_CACHE_LOCK:
+                cached = _HIST_CHART_CACHE.get(cache_key)
+            if cached and cached[0] == sig:
+                data["theme_heatmap_10d"] = cached[1]
+            else:
+                open_10d = [p.stem for p in files]
+                day_map: dict[str, dict[str, Any]] = {}
+                tracker: dict[str, dict[str, Any]] = {}
+                for p in files:
+                    d = p.stem
+                    c_list = _read_json(p) or []
+                    day_map[d] = {c["ts_code"]: c for c in c_list}
+                    top20 = {c["ts_code"] for c in c_list[:20]}
+                    for c in c_list:
+                        code = c["ts_code"]
+                        rec = tracker.setdefault(
+                            code,
+                            {"ts_code": code, "name": c["name"], "compound": 1.0, "hits_10d": 0, "today_pct": None},
+                        )
+                        pct = float(c.get("pct_change") or 0)
+                        rec["compound"] *= 1.0 + pct / 100.0
+                        if code in top20:
+                            rec["hits_10d"] += 1
+                        if d == open_10d[-1]:
+                            rec["today_pct"] = round(pct, 2)
+                ranked = sorted(tracker.values(), key=lambda x: (x["hits_10d"] * 2.5 + (x["compound"] - 1.0) * 100.0), reverse=True)[:15]
+                ranked.sort(key=lambda x: (x["compound"] - 1.0), reverse=True)
+                heatmap = {
+                    "dates": [f"{d[4:6]}-{d[6:8]}" for d in open_10d],
+                    "full_dates": [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in open_10d],
+                    "themes": [
+                        {
+                            "ts_code": r["ts_code"],
+                            "name": r["name"],
+                            "hits_10d": r["hits_10d"],
+                            "cum_10d_pct": round((r["compound"] - 1.0) * 100.0, 2),
+                            "today_pct": r["today_pct"],
+                            "values": [
+                                round(float(day_map[d][r["ts_code"]]["pct_change"]), 2)
+                                if r["ts_code"] in day_map[d] and day_map[d][r["ts_code"]].get("pct_change") is not None
+                                else None
+                                for d in open_10d
+                            ],
+                        }
+                        for r in ranked
+                    ],
+                }
+                with _SERVER_CACHE_LOCK:
+                    if len(_HIST_CHART_CACHE) >= 64:
+                        _HIST_CHART_CACHE.clear()
+                    _HIST_CHART_CACHE[cache_key] = (sig, heatmap)
+                data["theme_heatmap_10d"] = heatmap
     return data
 
 
@@ -492,6 +548,7 @@ class IntradayProcessManager:
         return preferred
 
     def ensure_started(self) -> dict[str, Any]:
+        already_starting = False
         with self._lock:
             if self.is_online(self._port):
                 return {
@@ -505,22 +562,28 @@ class IntradayProcessManager:
             if not self.is_available():
                 raise RuntimeError(f"未找到盘中工作台目录: {INTRADAY_DIR}")
 
-            port = self._pick_port(8787)
-            self._port = port
-            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            env = os.environ.copy()
-            env["PYTHONIOENCODING"] = "utf-8"
-            if self._shared_token:
-                env["ASHARE_LOCAL_TOKEN"] = self._shared_token
-            self._proc = subprocess.Popen(
-                [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
-                cwd=str(INTRADAY_DIR),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creation_flags,
-                env=env,
-            )
-            self._managed = True
+            if self._proc is not None and self._proc.poll() is None:
+                port = self._port
+                proc = self._proc
+                already_starting = True
+            else:
+                port = self._pick_port(8787)
+                self._port = port
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                env = os.environ.copy()
+                env["PYTHONIOENCODING"] = "utf-8"
+                if self._shared_token:
+                    env["ASHARE_LOCAL_TOKEN"] = self._shared_token
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
+                    cwd=str(INTRADAY_DIR),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                    env=env,
+                )
+                self._proc = proc
+                self._managed = True
 
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
@@ -530,11 +593,11 @@ class IntradayProcessManager:
                     "port": port,
                     "url": f"http://127.0.0.1:{port}",
                     "managed": True,
-                    "already_running": False,
+                    "already_running": already_starting,
                     "laya_online": self.is_laya_online(),
                 }
-            if self._proc and self._proc.poll() is not None:
-                raise RuntimeError(f"盘中工作台后端启动失败（退出码 {self._proc.returncode}）")
+            if proc.poll() is not None:
+                raise RuntimeError(f"盘中工作台后端启动失败（退出码 {proc.returncode}）")
             time.sleep(0.25)
 
         raise RuntimeError("盘中工作台后端启动超时（15s）")
@@ -652,7 +715,11 @@ def _build_sync_missing_plan(
     after_close_minute: int = 15,
 ) -> list[dict[str, Any]]:
     """扫描最近 N 个交易日并按升序生成一键补齐队列"""
-    info = check_data_integrity(body.max_days)
+    info = check_data_integrity(
+        body.max_days,
+        after_close_hour=after_close_hour,
+        after_close_minute=after_close_minute,
+    )
     plan: list[dict[str, Any]] = []
     seen_dates: set[str] = set()
 
@@ -687,6 +754,22 @@ def _build_sync_missing_plan(
     return plan
 
 
+_MAX_JOB_LOGS = 2000
+
+
+def _append_job_log(job_id: str, line: str) -> None:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            return
+        logs = job["logs"]
+        logs.append(line)
+        overflow = len(logs) - _MAX_JOB_LOGS
+        if overflow > 0:
+            del logs[:overflow]
+            job["log_dropped"] = int(job.get("log_dropped") or 0) + overflow
+
+
 def _run_batch_sync_thread(
     job_id: str,
     plan_items: list[dict[str, Any]],
@@ -699,8 +782,7 @@ def _run_batch_sync_thread(
     env["PYTHONIOENCODING"] = "utf-8"
 
     def append_log(line: str) -> None:
-        with JOBS_LOCK:
-            JOBS[job_id]["logs"].append(line)
+        _append_job_log(job_id, line)
 
     def set_progress(idx: int, d_iso: str, phase: str, ok_c: int, fail_c: int) -> None:
         with JOBS_LOCK:
@@ -716,6 +798,7 @@ def _run_batch_sync_thread(
     total = len(plan_items)
     ok_cnt = 0
     fail_cnt = 0
+    failed_dates: list[str] = []
     did_backfill = False
 
     try:
@@ -775,6 +858,9 @@ def _run_batch_sync_thread(
                     JOBS[job_id]["completed_dates"].append(d_iso)
             else:
                 fail_cnt += 1
+                failed_dates.append(d_iso)
+                with JOBS_LOCK:
+                    JOBS[job_id].setdefault("failed_dates", []).append(d_iso)
             set_progress(idx, d_iso, "完成" if day_ok else "失败", ok_cnt, fail_cnt)
 
         if total > 1 and ok_cnt > 0:
@@ -787,6 +873,8 @@ def _run_batch_sync_thread(
             JOBS[job_id]["status"] = "error" if (ok_cnt == 0 and fail_cnt > 0) else "done"
             if ok_cnt == 0 and fail_cnt > 0:
                 JOBS[job_id]["error"] = f"全部 {fail_cnt} 天处理失败"
+            elif failed_dates:
+                JOBS[job_id]["error"] = f"部分日期处理失败（{len(failed_dates)} 天）：{', '.join(failed_dates)}"
             JOBS[job_id]["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
             JOBS[job_id]["finished_mono"] = time.monotonic()
     except Exception as exc:
@@ -894,6 +982,8 @@ def _start_sync_missing_job(
                 "trigger": trigger,
                 "dates": dates_list,
                 "completed_dates": [],
+                "failed_dates": [],
+                "log_dropped": 0,
                 "progress": {
                     "current": 0,
                     "total": len(plan),
@@ -1000,8 +1090,8 @@ class AutoSyncScheduler:
         res = _start_sync_missing_job(
             req,
             trigger=trigger,
-            after_close_hour=int(cfg.get("after_close_hour") or 16),
-            after_close_minute=int(cfg.get("after_close_minute") or 15),
+            after_close_hour=int(16 if cfg.get("after_close_hour") is None else cfg.get("after_close_hour")),
+            after_close_minute=int(15 if cfg.get("after_close_minute") is None else cfg.get("after_close_minute")),
         )
         if res.get("status") == "up_to_date":
             self.last_result = "已完整，无需补齐"
@@ -1081,8 +1171,17 @@ def create_app(
             # compare_digest 比较 str 时遇到非 ASCII 字符会抛 TypeError，统一按字节比较
             if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
                 return JSONResponse({"detail": "无效的本地访问令牌"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        if path.startswith("/static/") and "cache-control" not in response.headers:
+            if path.startswith("/static/vendor/"):
+                response.headers["Cache-Control"] = "public, max-age=86400"
+            elif path.endswith((".js", ".css")):
+                response.headers["Cache-Control"] = "no-cache"
+            else:
+                response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
 
+    app.add_middleware(_SafeGZipMiddleware, minimum_size=1024)
     app.add_middleware(
         _ApiOnlyCors,
         allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
@@ -1337,7 +1436,7 @@ def create_app(
     @app.put("/api/watchlist")
     def update_watchlist(body: WatchlistUpdateIn):
         items_dict = [item.model_dump() for item in body.items]
-        with FileRunLock("save_watchlist"):
+        with FileRunLock("save_watchlist", lock_path=WATCHLIST_LOCK_PATH):
             save_watchlist_entries(items_dict, WATCHLIST_PATH)
         return {"ok": True, "count": len(items_dict)}
 
@@ -1478,8 +1577,8 @@ def create_app(
         return _start_sync_missing_job(
             req,
             trigger="manual",
-            after_close_hour=int(cfg.get("after_close_hour") or 16),
-            after_close_minute=int(cfg.get("after_close_minute") or 15),
+            after_close_hour=int(16 if cfg.get("after_close_hour") is None else cfg.get("after_close_hour")),
+            after_close_minute=int(15 if cfg.get("after_close_minute") is None else cfg.get("after_close_minute")),
         )
 
     @app.get("/api/tasks/auto-sync/status")
@@ -1511,8 +1610,11 @@ def create_app(
                     if not job:
                         yield f"data: {json.dumps({'type': 'error', 'message': '任务不存在'}, ensure_ascii=False)}\n\n"
                         return
-                    logs = job["logs"][idx:]
-                    idx += len(logs)
+                    dropped = int(job.get("log_dropped") or 0)
+                    raw_logs = job["logs"]
+                    start_off = max(0, idx - dropped)
+                    logs = raw_logs[start_off:]
+                    idx = dropped + len(raw_logs)
                     status = job["status"]
                     err = job.get("error")
 

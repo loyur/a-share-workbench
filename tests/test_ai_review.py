@@ -160,7 +160,7 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
                 {"name": "海光信息", "symbol": "688041", "tier": "趋势中军", "logic": "放量走强", "technical_analysis": "均线多头推升", "trend_prob": {"up": 60, "sideways": 25, "down": 15}},
             ],
             "watchlist_comments": [
-                {"symbol": "300840", "status_tag": "多头", "support_level": 14.0, "resistance_level": 15.2, "technical_analysis": "逆势走稳，均线多头排列", "trend_prob": {"up": 58, "sideways": 27, "down": 15}, "trend_note": "站稳14元看高一线"}
+                {"symbol": "600519", "status_tag": "多头", "support_level": 1460.0, "resistance_level": 1540.0, "technical_analysis": "逆势走稳，均线多头排列", "trend_prob": {"up": 58, "sideways": 27, "down": 15}, "trend_note": "站稳1460元看高一线"}
             ],
             "tomorrow_events": ["关注成交量变化"],
         }
@@ -181,7 +181,7 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
         self.assertIn("连板放量突破", p0["technical_analysis"])
         # 6大指数全部补齐
         self.assertEqual(len(ana["index_forecasts"]), 6)
-        # 2只自选股全部补齐（含未被LLM输出的301043）
+        # 2只自选股全部补齐（含未被LLM输出的300750）
         self.assertEqual(len(ana["watchlist_comments"]), 2)
         for wc in ana["watchlist_comments"]:
             self.assertNotIn("action_signal", wc)
@@ -360,6 +360,153 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
                 append_log=logs.append,
             )
         self.assertTrue(any("TIMEOUT:" in line for line in logs))
+
+    def test_after_close_threshold_consistency(self) -> None:
+        import datetime as dt
+
+        cal_path = self.cache_dir / "trade_cal.json"
+        cal_path.write_text(
+            json.dumps({"rows": [{"cal_date": "20261218", "is_open": 1}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        fake_now = dt.datetime(2026, 12, 18, 16, 10, 0)
+
+        class _FakeDT(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now
+
+        with mock.patch.object(common.datetime, "datetime", _FakeDT):
+            info_early = common.check_data_integrity(20, after_close_hour=18, after_close_minute=5)
+            self.assertFalse(info_early["after_close"])
+            self.assertNotIn("2026-12-18", info_early["missing_dates"])
+
+            info_after = common.check_data_integrity(20, after_close_hour=16, after_close_minute=5)
+            self.assertTrue(info_after["after_close"])
+            self.assertIn("2026-12-18", info_after["missing_dates"])
+
+    def test_deepseek_disable_thinking_param(self) -> None:
+        import llm_client
+
+        cfg_ds = {
+            "openai_api_key": "sk-test",
+            "openai_base_url": "https://api.deepseek.com/v1",
+            "openai_model": "deepseek-flash",
+        }
+        _, _, body_off, _ = llm_client.build_openai_request(cfg_ds, "sys", "usr", disable_thinking=True)
+        self.assertEqual(body_off.get("thinking"), {"type": "disabled"})
+
+        _, _, body_default, _ = llm_client.build_openai_request(cfg_ds, "sys", "usr", disable_thinking=False)
+        self.assertNotIn("thinking", body_default)
+
+        cfg_oai = {
+            "openai_api_key": "sk-test",
+            "openai_base_url": "https://api.openai.com/v1",
+            "openai_model": "gpt-4o-mini",
+        }
+        _, _, body_oai, _ = llm_client.build_openai_request(cfg_oai, "sys", "usr", disable_thinking=True)
+        self.assertNotIn("thinking", body_oai)
+
+    def test_rule_full_analysis_reads_mtd_pct_and_today_leading(self) -> None:
+        date_iso = "2026-12-16"
+        data = _rich_day_data(date_iso)
+        data["concepts_mtd_top15"] = [
+            {"name": "光通信", "mtd_pct": 18.65, "today_leading": "中际旭创"},
+            {"name": "算力租赁", "mtd_pct": 12.30, "today_leading": "润泽科技"},
+        ]
+        res = ai_review._generate_rule_full_analysis(date_iso, data, "2026-12-16 17:00:00")
+        t0 = res["monthly_top3_themes"][0]
+        self.assertEqual(t0["name"], "光通信")
+        self.assertIn("18.65%", t0["tag"])
+        self.assertIn("中际旭创", t0["logic"])
+
+    def test_fetch_today_flash_news_uses_fuyao_only(self) -> None:
+        import datetime as dt
+        import httpx
+
+        today_iso = dt.date.today().isoformat()
+        ts_ms = int(dt.datetime.now().timestamp() * 1000)
+        ai_review._FLASH_NEWS_CACHE.clear()
+
+        # 未配置 fuyao_api_key 时直接返回 []，绝不发 HTTP 请求
+        with mock.patch.object(ai_review, "_load_fuyao_api_key", return_value=""), \
+             mock.patch.object(watchlist_ai, "_get_http_client", side_effect=AssertionError("should not call http")):
+            self.assertEqual(ai_review._fetch_today_flash_news(today_iso), [])
+
+        fake_resp = httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "items": [
+                        {
+                            "id": "f1",
+                            "title": "央行开展逆回购操作",
+                            "summary": "保持流动性合理充裕",
+                            "create_time_ms": ts_ms,
+                            "tags": [{"name": "A股"}],
+                        }
+                    ]
+                },
+            },
+        )
+        fake_client = mock.Mock()
+        fake_client.get.return_value = fake_resp
+        with mock.patch.object(ai_review, "_load_fuyao_api_key", return_value="fake-fuyao-key"), \
+             mock.patch.object(watchlist_ai, "_get_http_client", return_value=fake_client):
+            items = ai_review._fetch_today_flash_news(today_iso)
+        self.assertEqual(len(items), 1)
+        self.assertIn("央行开展逆回购操作", items[0])
+        for c in fake_client.get.call_args_list:
+            self.assertIn("fuyao.aicubes.cn", c.args[0])
+            self.assertNotIn("sina", c.args[0].lower())
+
+    def test_batch_sync_partial_failure_and_log_cap(self) -> None:
+        job_id = "test_partial_1"
+        with server.JOBS_LOCK:
+            server.JOBS[job_id] = {
+                "job_id": job_id,
+                "date_iso": "2026-12-16",
+                "mode": "sync_missing",
+                "ai_mode": "none",
+                "ai_dates": [],
+                "dates": ["2026-12-15", "2026-12-16"],
+                "completed_dates": [],
+                "failed_dates": [],
+                "log_dropped": 0,
+                "progress": {"current": 0, "total": 2, "current_date": "2026-12-15", "phase": "准备中", "ok_count": 0, "fail_count": 0},
+                "status": "running",
+                "logs": [],
+                "started_at": "2026-12-16T18:00:00",
+                "finished_at": None,
+                "error": None,
+            }
+        plan = [
+            {"date": "2026-12-15", "action": "render_only"},
+            {"date": "2026-12-16", "action": "render_only"},
+        ]
+        call_seq = {"n": 0}
+
+        def _fake_subproc(*args, **kwargs):
+            call_seq["n"] += 1
+            return 0 if call_seq["n"] == 1 else 1
+
+        with mock.patch.object(server, "_run_subprocess_with_timeout", side_effect=_fake_subproc), \
+             mock.patch.object(server.render_report, "rebuild_archive_index"):
+            server._run_batch_sync_thread(job_id, plan, ai_mode="none", backfill_20d_cache=False)
+
+        with server.JOBS_LOCK:
+            job = dict(server.JOBS[job_id])
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["completed_dates"], ["2026-12-15"])
+        self.assertEqual(job["failed_dates"], ["2026-12-16"])
+        self.assertIn("部分日期处理失败", job["error"] or "")
+
+        for i in range(server._MAX_JOB_LOGS + 50):
+            server._append_job_log(job_id, f"line-{i}")
+        with server.JOBS_LOCK:
+            self.assertEqual(len(server.JOBS[job_id]["logs"]), server._MAX_JOB_LOGS)
+            self.assertGreater(server.JOBS[job_id]["log_dropped"], 0)
 
 
 if __name__ == "__main__":

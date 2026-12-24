@@ -13,7 +13,7 @@ reports/
 历史复盘目录.html
 
 # Desktop shell & runtime logs
-.run.lock
+*.lock
 .desktop_server.json
 .desktop_app.log
 logs/

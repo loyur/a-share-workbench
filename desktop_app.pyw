@@ -116,13 +116,15 @@ def main():
     srv_thread.start()
 
     deadline = time.monotonic() + 8.0
+    poll_sleep = 0.02
     while time.monotonic() < deadline:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=0.8) as r:
                 if r.status == 200:
                     break
         except Exception:
-            time.sleep(0.1)
+            time.sleep(poll_sleep)
+            poll_sleep = min(0.1, poll_sleep * 1.5)
 
     q = urllib.parse.urlencode({k: v for k, v in [("tab", args.tab), ("date", args.date), ("stock", args.stock)] if v})
     url = f"http://127.0.0.1:{port}/" + (f"?{q}" if q else "")

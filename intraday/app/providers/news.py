@@ -1,18 +1,8 @@
 from __future__ import annotations
 
 import re
-import time
 from typing import Any, Dict, List, Tuple
 
-import httpx
-
-
-SINA_NEWS_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Referer": "https://finance.sina.com.cn/",
-}
-
-# Domain lexicon for fast zero-latency A-share news sentiment & sector tagging
 BULL_STRONG_KW = (
     "降准", "降息", "LPR下调", "超预期", "重大利好", "回购", "增持", "净买入",
     "业绩大增", "净利同比增", "扭亏为盈", "突破", "政策支持", "补贴", "大基金",
@@ -121,7 +111,7 @@ def rule_analyze_news_item(text: str, tags: List[str]) -> Dict[str, Any]:
 
 
 class BreakingNewsProvider:
-    """Fetches real-time 7x24 A-share breaking financial news (Fuyao primary -> Sina fallback)."""
+    """Fetches real-time 7x24 A-share breaking financial news strictly from official Fuyao API."""
 
     def __init__(
         self,
@@ -132,15 +122,17 @@ class BreakingNewsProvider:
         self.timeout = timeout
         self.fuyao_provider = fuyao_provider
         self.channel_manager = channel_manager
-        self._client = httpx.AsyncClient(
-            headers=SINA_NEWS_HEADERS,
-            timeout=timeout,
-            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
-        )
-        self._cache: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
+        self._last_items: List[Dict[str, Any]] = []
 
     async def close(self) -> None:
-        await self._client.aclose()
+        return None
+
+    def _filter_cached(self, limit: int, important_only: bool) -> List[Dict[str, Any]]:
+        if not self._last_items:
+            return []
+        if important_only:
+            return [x for x in self._last_items if x.get("ai", {}).get("important")][:limit]
+        return self._last_items[:limit]
 
     async def fetch_latest(self, limit: int = 20, important_only: bool = False) -> List[Dict[str, Any]]:
         can_use_fuyao = (
@@ -148,59 +140,17 @@ class BreakingNewsProvider:
             if self.channel_manager is not None
             else (self.fuyao_provider is not None and getattr(self.fuyao_provider, "enabled", False))
         )
-        if can_use_fuyao and self.fuyao_provider is not None:
-            try:
-                return await self.fuyao_provider.fetch_flash_news(limit=limit, important_only=important_only)
-            except Exception as exc:
-                if self.channel_manager is not None:
-                    self.channel_manager.record_primary_failure(exc, action_name="突发快讯")
-        now = time.monotonic()
-        if now < self._cache[0] and self._cache[1]:
-            items = self._cache[1]
-        else:
-            resp = await self._client.get(
-                "https://zhibo.sina.com.cn/api/zhibo/feed",
-                params={
-                    "page": 1,
-                    "page_size": max(limit * 2, 30),
-                    "zhibo_id": 152,
-                    "tag_id": 0,
-                    "dire": "f",
-                    "dpc": 1,
-                },
-                timeout=self.timeout,
-            )
-            resp.raise_for_status()
-            raw_list = resp.json().get("result", {}).get("data", {}).get("feed", {}).get("list", [])
-            parsed: List[Dict[str, Any]] = []
-            for row in raw_list:
-                text = _strip_html(row.get("rich_text", ""))
-                if not text:
-                    continue
-                tags = [str(t.get("name", "")) for t in (row.get("tag") or []) if t.get("name")]
-                # Extract bracket title if present
-                m = re.match(r"^【([^】]{2,50})】(.*)$", text)
-                title = m.group(1) if m else text[:36] + ("..." if len(text) > 36 else "")
-                body = m.group(2).strip() if m else text
-                analysis = rule_analyze_news_item(text, tags)
-                if row.get("top_value") and int(row.get("top_value") or 0) > 0:
-                    analysis["important"] = True
-                parsed.append(
-                    {
-                        "id": str(row.get("id", "")),
-                        "time": str(row.get("create_time", ""))[-8:],
-                        "full_time": str(row.get("create_time", "")),
-                        "title": title,
-                        "content": body or text,
-                        "raw_text": text,
-                        "tags": tags[:3],
-                        "ai": analysis,
-                    }
-                )
-            self._cache = (now + 45.0, parsed)
-            items = parsed
+        if not can_use_fuyao or self.fuyao_provider is None:
+            return self._filter_cached(limit, important_only)
 
-        if important_only:
-            filtered = [x for x in items if x["ai"]["important"]]
-            return filtered[:limit]
-        return items[:limit]
+        try:
+            full_items = await self.fuyao_provider.fetch_flash_news(
+                limit=max(limit, 40), important_only=False
+            )
+            if isinstance(full_items, list) and full_items:
+                self._last_items = full_items
+            return self._filter_cached(limit, important_only)
+        except Exception as exc:
+            if self.channel_manager is not None:
+                self.channel_manager.record_primary_failure(exc, action_name="突发快讯")
+            return self._filter_cached(limit, important_only)

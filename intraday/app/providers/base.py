@@ -153,18 +153,6 @@ class BaseMarketProvider(ABC):
     async def fetch_intraday_trend(self, index_code: str = "000001") -> Dict[str, Any]:
         """Return intraday minute trend for a core index or individual A-share stock."""
 
-    async def fetch_stock_flow(self, stock_code: str) -> Dict[str, Any]:
-        """Optional: return intraday minute main capital flow for an individual stock."""
-        return {
-            "summary": {
-                "main": 0.0,
-                "super": 0.0,
-                "has_intraday_series": False,
-                "note": "当前通道暂不支持个股分时主力曲线",
-            },
-            "series": [],
-        }
-
     async def fetch_stock_ticks(self, stock_code: str) -> Dict[str, Any]:
         """Optional: return intraday 3-second tick details for an individual stock."""
         return {
@@ -174,13 +162,13 @@ class BaseMarketProvider(ABC):
             "ticks": [],
         }
 
-    @abstractmethod
     async def fetch_market_flow(self) -> Dict[str, Any]:
-        """Return SH+SZ total main capital flow summary and intraday minute series."""
+        """Optional: return SH+SZ total capital flow summary and intraday minute series."""
+        return {"summary": {}, "series": []}
 
-    @abstractmethod
     async def fetch_sector_flows(self, kind: str = "industry", limit: int = 12) -> Dict[str, Any]:
-        """Return industry or concept sector capital flow rankings (inflow & outflow)."""
+        """Optional: return industry or concept sector capital flow rankings (inflow & outflow)."""
+        return {"kind": kind, "inflow": [], "outflow": []}
 
     @abstractmethod
     async def fetch_watchlist(self, codes: List[str]) -> List[Dict[str, Any]]:

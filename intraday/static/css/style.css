@@ -15,6 +15,23 @@
   --accent-bg: rgba(59, 130, 246, 0.16);
 }
 
+html[data-theme="light"] {
+  --bg: #f1f5f9;
+  --panel: #ffffff;
+  --panel-alt: #f8fafc;
+  --border: #cbd5e1;
+  --text: #0f172a;
+  --muted: #64748b;
+  --up: #dc2626;
+  --up-bg: rgba(220, 38, 38, 0.10);
+  --down: #16a34a;
+  --down-bg: rgba(22, 163, 74, 0.10);
+  --warn: #d97706;
+  --warn-bg: rgba(217, 119, 6, 0.10);
+  --accent: #2563eb;
+  --accent-bg: rgba(37, 99, 235, 0.12);
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -60,6 +77,10 @@ body {
   border-radius: 10px;
   padding: 8px 12px;
   overflow: hidden;
+}
+
+html[data-theme="light"] .news-ticker-bar {
+  background: linear-gradient(90deg, #ffffff 0%, #f8fafc 100%);
 }
 
 .news-ticker-left {
@@ -687,7 +708,7 @@ body {
 .toast.bear { border-left-color: var(--down); }
 .toast.warn { border-left-color: var(--warn); }
 
-/* Breaking News Detail Modal & Feedback Buttons */
+/* Breaking News Detail Modal */
 .news-modal {
   position: fixed;
   inset: 0;
@@ -765,27 +786,6 @@ body {
   flex: 1;
   min-width: 200px;
 }
-
-.fb-group {
-  display: inline-flex;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.fb-btn {
-  background: transparent;
-  border: 1px solid #2b3c5a;
-  color: var(--muted);
-  border-radius: 4px;
-  padding: 1px 6px;
-  font-size: 10px;
-  cursor: pointer;
-}
-
-.fb-btn:hover { border-color: #60a5fa; color: var(--text); }
-.fb-btn.active-bull { background: var(--up-bg); border-color: var(--up); color: var(--up); font-weight: 600; }
-.fb-btn.active-neutral { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); font-weight: 600; }
-.fb-btn.active-bear { background: var(--down-bg); border-color: var(--down); color: var(--down); font-weight: 600; }
 
 .select-ctrl {
   background: var(--panel-alt);

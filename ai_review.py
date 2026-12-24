@@ -12,12 +12,14 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from common import BASE_DIR, DATA_DIR, FileRunLock, atomic_write_json, has_full_market_analysis
+from common import CONFIG_PATH, DATA_DIR, FileRunLock, atomic_write_json, has_full_market_analysis
 import render_report
 import watchlist_ai
 
@@ -66,47 +68,114 @@ def _find_prev_analysis(date_iso: str) -> dict[str, Any] | None:
     return None
 
 
+_FLASH_NEWS_LOCK = threading.Lock()
 _FLASH_NEWS_CACHE: dict[str, tuple[float, list[str]]] = {}
 
 
-def _fetch_today_flash_news(date_iso: str, limit: int = 15) -> list[str]:
-    """仅当目标日期距今 <= 1 天时，静默拉取新浪 7x24 财经快讯摘要作为真实新闻上下文（含 180s 缓存）"""
+def _load_fuyao_api_key() -> str:
+    env_key = (os.environ.get("HITHINK_FINANCE_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    cfg = _read_json_safe(CONFIG_PATH)
+    return str(cfg.get("fuyao_api_key") or "").strip()
+
+
+def _fetch_today_flash_news(date_iso: str, limit: int = 25) -> list[str]:
+    """仅当目标日期距今 <= 1 天时，静默拉取同花顺 Fuyao 官方 7x24 快讯摘要（含 180s 缓存与 5s 预算，零新浪依赖）"""
     now_mono = time.monotonic()
-    cached = _FLASH_NEWS_CACHE.get(date_iso)
-    if cached and now_mono < cached[0]:
-        return list(cached[1])
+    with _FLASH_NEWS_LOCK:
+        cached = _FLASH_NEWS_CACHE.get(date_iso)
+        if cached and now_mono < cached[0]:
+            return list(cached[1])
     try:
         target_dt = datetime.datetime.strptime(date_iso, "%Y-%m-%d").date()
         if abs((datetime.date.today() - target_dt).days) > 1:
             return []
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://finance.sina.com.cn/",
-        }
-        client = watchlist_ai._get_http_client()
-        resp = client.get(
-            "https://zhibo.sina.com.cn/api/zhibo/feed",
-            params={"page": 1, "page_size": 40, "zhibo_id": 152, "tag_id": 0, "dire": "f", "dpc": 1},
-            headers=headers,
-            timeout=3.0,
-        )
-        if resp.status_code != 200:
+        api_key = _load_fuyao_api_key()
+        if not api_key:
             return []
-        feed = ((resp.json().get("result") or {}).get("data") or {}).get("feed") or {}
-        rows = feed.get("list") or []
-        out: list[str] = []
-        for r in rows:
-            ctime = str(r.get("create_time") or "")
-            if date_iso not in ctime:
-                continue
-            txt = re.sub(r"<[^>]+>", "", str(r.get("rich_text") or "")).strip()
-            txt = re.sub(r"\s+", " ", txt)
-            if len(txt) < 12:
-                continue
-            out.append(f"[{ctime[-8:]}] {txt[:130]}")
-            if len(out) >= limit:
+
+        headers = {"X-api-key": api_key, "User-Agent": "A-Share-Workbench/2.0"}
+        client = watchlist_ai._get_http_client()
+        deadline = time.monotonic() + 5.0
+        merged: dict[str, dict[str, Any]] = {}
+        for tag_id in (21103, 21111):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.2:
                 break
-        _FLASH_NEWS_CACHE[date_iso] = (now_mono + 180.0, list(out))
+            resp = client.get(
+                "https://fuyao.aicubes.cn/api/news/flash/list",
+                params={"tag_id": tag_id, "seq": "0"},
+                headers=headers,
+                timeout=min(2.5, max(0.8, remaining)),
+            )
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            if payload.get("code") != 0:
+                continue
+            for row in (payload.get("data") or {}).get("items") or []:
+                nid = str(row.get("id") or "")
+                if nid and nid not in merged:
+                    merged[nid] = row
+
+        important_tags = {"焦点", "重要", "A股", "异动", "宏观", "政策", "央行", "行业", "公司"}
+        seen_txt: set[str] = set()
+        important_items: list[tuple[int, str]] = []
+        normal_items: list[tuple[int, str]] = []
+
+        for r in merged.values():
+            try:
+                ts_ms = int(float(r.get("create_time_ms") or 0))
+            except (TypeError, ValueError):
+                ts_ms = 0
+            if ts_ms > 0:
+                dt_obj = datetime.datetime.fromtimestamp(ts_ms / 1000.0)
+                if dt_obj.strftime("%Y-%m-%d") != date_iso:
+                    continue
+                t_str = dt_obj.strftime("%H:%M:%S")
+            else:
+                continue
+
+            title = str(r.get("title") or "").strip()
+            summary = str(r.get("summary") or "").strip()
+            txt = f"【{title}】{summary}" if title else summary
+            txt = re.sub(r"<[^>]+>", "", txt).strip()
+            txt = re.sub(r"\s+", " ", txt)
+            if len(txt) < 10:
+                continue
+            dedup_key = txt[:48]
+            if dedup_key in seen_txt:
+                continue
+            seen_txt.add(dedup_key)
+
+            tags = r.get("tags") or []
+            tag_names = {
+                str(t.get("name") or "").strip()
+                for t in tags
+                if isinstance(t, dict)
+            }
+            is_imp = bool(tag_names & important_tags)
+            line = f"[{t_str}] {txt[:140]}"
+            if is_imp:
+                important_items.append((ts_ms, line))
+            else:
+                normal_items.append((ts_ms, line))
+
+        picked = important_items[:limit]
+        if len(picked) < limit:
+            picked.extend(normal_items[: limit - len(picked)])
+        picked.sort(key=lambda x: x[0], reverse=True)
+        out = [line for _, line in picked[:limit]]
+        with _FLASH_NEWS_LOCK:
+            if len(_FLASH_NEWS_CACHE) >= 16:
+                expired = [k for k, v in _FLASH_NEWS_CACHE.items() if now_mono >= v[0]]
+                for k in expired:
+                    _FLASH_NEWS_CACHE.pop(k, None)
+                if len(_FLASH_NEWS_CACHE) >= 16:
+                    oldest_key = min(_FLASH_NEWS_CACHE, key=lambda k: _FLASH_NEWS_CACHE[k][0])
+                    _FLASH_NEWS_CACHE.pop(oldest_key, None)
+            _FLASH_NEWS_CACHE[date_iso] = (time.monotonic() + 180.0, list(out))
         return out
     except Exception:
         return []
@@ -351,8 +420,8 @@ def _generate_rule_full_analysis(date_iso: str, data_obj: dict[str, Any], now_st
     for i, t in enumerate((mtd_top or concepts_top)[:3], 1):
         monthly_top3_themes.append({
             "name": t.get("name") or f"主线{i}",
-            "tag": f"本月累计 {t.get('cum_pct', t.get('pct_change', '-'))}%",
-            "logic": f"本月/当日表现居前（今日领涨股：{t.get('today_leading_name') or t.get('leading') or '-'}）。",
+            "tag": f"本月累计 {t.get('mtd_pct', t.get('cum_pct', t.get('pct_change', '-')))}%",
+            "logic": f"本月/当日表现居前（今日领涨股：{t.get('today_leading') or t.get('today_leading_name') or t.get('leading') or '-'}）。",
             "strategy": "聚焦核心前排与大资金容量中军，回踩均线低吸不追高。",
         })
 
@@ -559,10 +628,46 @@ def generate_full_review(
     }
 
 
+def normalize_existing_analysis(date_iso: str, rerender: bool = True) -> dict[str, Any]:
+    """对已存在的 YYYY-MM-DD_analysis.json 做精确行情回填与 Schema 归一化校验。"""
+    data_path = DATA_DIR / f"{date_iso}.json"
+    ana_path = DATA_DIR / f"{date_iso}_analysis.json"
+    if not data_path.exists():
+        raise FileNotFoundError(f"未找到 {date_iso} 的行情数据文件 ({data_path})")
+    if not ana_path.exists():
+        raise FileNotFoundError(f"未找到 {date_iso} 的分析文件 ({ana_path})")
+
+    data_obj = _read_json_safe(data_path)
+    raw_ana = _read_json_safe(ana_path)
+    now_str = str(raw_ana.get("ai_updated_at") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    engine_label = str(raw_ana.get("ai_engine") or "外部深度复盘").strip()
+    fallback = _generate_rule_full_analysis(date_iso, data_obj, now_str)
+    normalized = _normalize_full_analysis(raw_ana, data_obj, engine_label, now_str, fallback)
+
+    with FileRunLock(f"ai_review_norm:{date_iso}"):
+        atomic_write_json(ana_path, normalized)
+
+    if rerender:
+        render_report.render_date(date_iso, rebuild_archive=True)
+
+    return {
+        "ok": True,
+        "date_iso": date_iso,
+        "engine": normalized["ai_engine"],
+        "watchlist_count": len(normalized["watchlist_comments"]),
+        "picks_count": len(normalized["potential_stocks"]),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="统一云端/本地 LLM 复盘入口（全市场 + 自选股）")
     parser.add_argument("--date", required=True, help="目标日期 YYYY-MM-DD")
-    parser.add_argument("--mode", default="full", choices=["full", "watchlist"], help="full=全市场+自选股，watchlist=仅自选股")
+    parser.add_argument(
+        "--mode",
+        default="full",
+        choices=["full", "watchlist", "normalize"],
+        help="full=全市场+自选股，watchlist=仅自选股，normalize=校验并归一化已有分析文件",
+    )
     parser.add_argument("--symbols", default="", help="mode=watchlist 时可选指定逗号分隔代码")
     parser.add_argument("--provider", default="", help="可选：auto|gemini|openai|ollama|rule")
     parser.add_argument("--no-render", action="store_true", help="写盘后不自动重新渲染报告")
@@ -581,6 +686,12 @@ def main() -> None:
             rerender=not args.no_render,
         )
         print(f"OK: watchlist_ai {date_iso} | engine={res['engine']} | count={res['count']}")
+    elif args.mode == "normalize":
+        res = normalize_existing_analysis(date_iso=date_iso, rerender=not args.no_render)
+        print(
+            f"OK: normalize {date_iso} | engine={res['engine']} | "
+            f"picks={res['picks_count']} | watchlist={res['watchlist_count']}"
+        )
     else:
         res = generate_full_review(
             date_iso=date_iso,

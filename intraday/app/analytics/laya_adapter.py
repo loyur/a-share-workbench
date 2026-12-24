@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict
@@ -14,7 +13,7 @@ LAYA_SERVER_SCRIPT = ROOT / "scripts" / "laya_server.py"
 
 
 class LayaClient:
-    """Client adapter for local Laya System-1 decision server (default http://127.0.0.1:8790)."""
+    """Client adapter for local Laya System-1 T+0 decision server (default http://127.0.0.1:8790)."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8790") -> None:
         self.base_url = base_url.rstrip("/")
@@ -80,8 +79,8 @@ class LayaClient:
             "checkpoint": self.checkpoint,
         }
 
-    async def decide(self, text: str, question: str, channel: str = "news") -> Dict[str, Any] | None:
-        """Ask local Laya server to classify into ['利多', '震荡中性', '利空'] using news or t0 checkpoint."""
+    async def decide(self, text: str, question: str = "5m T0 decision", channel: str = "t0") -> Dict[str, Any] | None:
+        """Ask local Laya T+0 server to classify 5m K-line state into ['利多', '震荡中性', '利空']."""
         if not await self.ensure_online():
             return None
         try:

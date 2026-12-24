@@ -120,17 +120,7 @@ class CloudAiUnifiedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out1[0]["ai"]["engine"], "云端LLM (deepseek-flash)")
         self.assertEqual(out2[0]["ai"]["label"], "重大利多")
 
-    async def test_decide_t0_signal_cache_and_integration(self) -> None:
-        mock_t0 = json.dumps({"choice": "利多", "confidence": 82}, ensure_ascii=False)
-        call_mock = mock.AsyncMock(return_value=(mock_t0, "云端LLM (deepseek-flash)"))
-        with mock.patch.object(self.engine, "_call_openai_compat", new=call_mock):
-            r1 = await self.engine.decide_t0_signal("IM0", "中证1000期指主力(IM)", "5m放量突破", "2026-12-17 10:30")
-            r2 = await self.engine.decide_t0_signal("IM0", "中证1000期指主力(IM)", "5m放量突破", "2026-12-17 10:30")
-        self.assertEqual(call_mock.await_count, 1)
-        self.assertIsNotNone(r1)
-        self.assertEqual(r1["engine"], "云端LLM (deepseek-flash)")
-        self.assertEqual(r2["confidence"], 82)
-
+    async def test_intraday_t0_laya_integration(self) -> None:
         # 验证 intraday_t0 保持原 Laya 文案（前横盘后急跌至下轨触发 buy_pts >= 40）
         bars = [
             {
@@ -147,7 +137,7 @@ class CloudAiUnifiedTests(unittest.IsolatedAsyncioTestCase):
         bars.append({"time": "10:32", "open": 10.62, "high": 10.65, "low": 10.20, "close": 10.25, "volume": 3000})
         bars.append({"time": "10:33", "open": 10.25, "high": 10.35, "low": 10.10, "close": 10.28, "volume": 4000})
         laya_mock = {"sentiment": "bull", "label": "偏利多", "confidence": 82, "engine": "Laya (laya-t0)"}
-        sig = intraday_t0.analyze_5m_t0_signal("300840", "酷特智能", bars, laya_result=laya_mock)
+        sig = intraday_t0.analyze_5m_t0_signal("600519", "贵州茅台", bars, laya_result=laya_mock)
         self.assertEqual(sig["engine"], "5m共振 + Laya (laya-t0)")
         self.assertEqual(sig["action_type"], "buy")
 

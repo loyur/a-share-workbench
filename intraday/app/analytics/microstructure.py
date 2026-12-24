@@ -32,20 +32,25 @@ def analyze_intraday_microstructure(
     2. Pure Tick mode (fallback when using Tencent 3s ticks without L2 flow):
        Detects price-vs-active-order divergence, big-slice sweeps/dumps, and up/down price-impact asymmetry.
     """
-    cont_ticks = [
-        t
-        for t in (ticks or [])
-        if str(t.get("time", "")) >= "09:30:00"
-        and int(t.get("vol", 0)) > 0
-        and float(t.get("price", 0)) > 0
-    ]
-    all_valid_ticks = [
-        t
-        for t in (ticks or [])
-        if str(t.get("time", "")) >= "09:25:00"
-        and int(t.get("vol", 0)) > 0
-        and float(t.get("price", 0)) > 0
-    ]
+    cont_ticks: List[Dict[str, Any]] = []
+    total_vol = 0
+    total_amt = 0.0
+    tick_minutes: set[str] = set()
+    for t in ticks or []:
+        t_str = str(t.get("time", ""))
+        if t_str < "09:25:00":
+            continue
+        v = int(t.get("vol", 0))
+        if v <= 0:
+            continue
+        p = float(t.get("price", 0))
+        if p <= 0:
+            continue
+        total_vol += v
+        total_amt += float(t.get("amt") or p * v * 100.0)
+        if t_str >= "09:30:00":
+            cont_ticks.append(t)
+            tick_minutes.add(str(t.get("hhmm") or t_str[:5]))
 
     has_l2 = bool(flow_series and len(flow_series) >= 3)
     if not cont_ticks and not has_l2:
@@ -81,17 +86,7 @@ def analyze_intraday_microstructure(
         mode = "tick_only"
         mode_label = "腾讯逐笔" if tick_source == "tencent" else "纯逐笔模式"
 
-    # 1. Pre-scan total volume / amount for adaptive thresholds
-    total_vol = 0
-    total_amt = 0.0
-    for t in all_valid_ticks:
-        v = int(t.get("vol", 0))
-        amt = float(t.get("amt") or float(t.get("price", 0)) * v * 100.0)
-        total_vol += v
-        total_amt += amt
-
     # Estimate active minutes from ticks for adaptive big-slice threshold
-    tick_minutes = {str(t.get("hhmm") or str(t.get("time", ""))[:5]) for t in cont_ticks}
     active_mins = max(1, len(tick_minutes))
     avg_min_amt_wan = (total_amt / 1e4) / active_mins if total_amt > 0 else 80.0
     flow_thresh = max(35.0, min(1200.0, avg_min_amt_wan * 0.45))

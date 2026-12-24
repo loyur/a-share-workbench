@@ -66,12 +66,14 @@ PICKS_HISTORY_PATH = DATA_DIR / "picks_history.json"
 LATEST_HTML_PATH = BASE_DIR / "最新复盘.html"
 ARCHIVE_HTML_PATH = BASE_DIR / "历史复盘目录.html"
 LOCK_PATH = BASE_DIR / ".run.lock"
+CONFIG_LOCK_PATH = BASE_DIR / ".config.lock"
+WATCHLIST_LOCK_PATH = BASE_DIR / ".watchlist.lock"
 DESKTOP_STATE_PATH = BASE_DIR / ".desktop_server.json"
 INTRADAY_DIR = Path(os.environ.get("ASHARE_INTRADAY_DIR") or (BASE_DIR / "intraday")).resolve()
 
 DEFAULT_WATCHLIST_HEADER = """# A股自选股列表
 
-> 请在下方直接填写你关注的股票（每行一只，支持“名称 代码”，也支持可选写成本价、仓位、止盈/止损预警价和备注，例如：`广立微 301095 成本65 3成仓 止盈72 止损60 关注EDA`）。
+> 请在下方直接填写你关注的股票（每行一只，支持“名称 代码”，也支持可选写成本价、仓位、止盈/止损预警价和备注，例如：`贵州茅台 600519 成本1500 2成仓 止盈1700 止损1400 长期观察`）。
 > 每日 20:00 复盘任务会自动读取此文件，计算浮动盈亏、预警状态并扫描未来 60 天解禁风险；你可以随时在工作台或此文件中增删。
 > 以 `#` 或 `>` 开头的行会被自动忽略。
 
@@ -189,9 +191,9 @@ class FileRunLock:
 def parse_watchlist_entries(path: Path = WATCHLIST_PATH) -> list[dict[str, Any]]:
     """
     解析 watchlist.md，支持格式示例：
-      广立微 301095
-      广立微 301095 成本65 3成仓 止盈72 止损60 关注EDA国产替代
-      - 酷特智能 300840 成本14.2 2成仓 目标16.5 防守13.5
+      贵州茅台 600519
+      贵州茅台 600519 成本1500 2成仓 止盈1700 止损1400 长期观察
+      - 宁德时代 300750 成本220 3成仓 目标260 防守200
     按严格顺序提取代码、成本、止盈、止损、仓位，防止 6 位股票代码紧跟“成”字被误识别为仓位。
     """
     if not path.exists():
@@ -421,7 +423,7 @@ def load_auto_sync_config() -> dict[str, Any]:
 
 def save_auto_sync_config(patch: dict[str, Any]) -> dict[str, Any]:
     """原子更新 config.json 中的 auto_sync 配置段，保留其他密钥与设置"""
-    with FileRunLock("save_auto_sync_config"):
+    with FileRunLock("save_auto_sync_config", lock_path=CONFIG_LOCK_PATH):
         root = _load_json_safe(CONFIG_PATH) or {}
         current = load_auto_sync_config()
         if "enabled" in patch and patch["enabled"] is not None:
@@ -444,15 +446,26 @@ def save_auto_sync_config(patch: dict[str, Any]) -> dict[str, Any]:
     return load_auto_sync_config()
 
 
-def check_data_integrity(max_days: int = 20) -> dict[str, Any]:
+def check_data_integrity(
+    max_days: int = 20,
+    after_close_hour: int | None = None,
+    after_close_minute: int | None = None,
+) -> dict[str, Any]:
     """
     检查最近 max_days 个已收盘交易日的数据、分析与报告完整性。
-    今天若早于 16:00（尚未稳定收齐盘后数据），不把今天标红缺失。
+    今天若早于盘后触发时间（默认读取 auto_sync 配置的 after_close_hour:after_close_minute），不把今天标红缺失。
     """
     now = datetime.datetime.now()
     today_str = now.strftime("%Y%m%d")
     today_iso = now.strftime("%Y-%m-%d")
-    after_close = now.hour >= 16
+    if after_close_hour is None or after_close_minute is None:
+        sync_cfg = load_auto_sync_config()
+        close_h = int(sync_cfg.get("after_close_hour") if after_close_hour is None else after_close_hour)
+        close_m = int(sync_cfg.get("after_close_minute") if after_close_minute is None else after_close_minute)
+    else:
+        close_h = int(after_close_hour)
+        close_m = int(after_close_minute)
+    after_close = (now.hour, now.minute) >= (close_h, close_m)
 
     cal_cache = _load_trade_cal_cached()
     open_dates_iso: list[str] = []
@@ -678,7 +691,7 @@ def sync_watchlist_symbol(
     by_sym = {str(r.get("symbol")): r for r in rows}
     by_name = {str(r.get("name")): r for r in rows}
 
-    with FileRunLock(f"sync_watchlist:{action}:{code}"):
+    with FileRunLock(f"sync_watchlist:{action}:{code}", lock_path=WATCHLIST_LOCK_PATH):
         entries = parse_watchlist_entries(path)
         items: list[dict[str, Any]] = []
         found = False

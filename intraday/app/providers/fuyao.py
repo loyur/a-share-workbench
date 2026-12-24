@@ -501,22 +501,22 @@ class FuyaoProvider(BaseMarketProvider):
         return items[:limit]
 
     async def fetch_intraday_trend(self, index_code: str = "000001") -> Dict[str, Any]:
-        raise NotImplementedError("Fuyao does not provide minute intraday trend; route to backup")
+        raise NotImplementedError("Fuyao does not provide minute intraday trend; route to tencent")
 
     async def fetch_stock_ticks(self, stock_code: str) -> Dict[str, Any]:
-        raise NotImplementedError("Fuyao does not provide 3s ticks; route to backup")
+        raise NotImplementedError("Fuyao does not provide 3s ticks; route to tencent")
 
     async def fetch_market_flow(self) -> Dict[str, Any]:
-        raise NotImplementedError("Fuyao capital-flow is in-app only; route to backup")
+        raise NotImplementedError("Fuyao capital-flow is in-app only; use ETF net subscription summary")
 
     async def fetch_sector_flows(self, kind: str = "industry", limit: int = 12) -> Dict[str, Any]:
-        raise NotImplementedError("Fuyao sector flow is not exposed via REST; route to backup")
+        raise NotImplementedError("Fuyao sector flow is not exposed via REST")
 
     async def fetch_watchlist(self, codes: List[str]) -> List[Dict[str, Any]]:
-        raise NotImplementedError("Use Fuyao fetch_watchlist_quotes fused with backup")
+        raise NotImplementedError("Use Fuyao fetch_watchlist_quotes fused with tencent")
 
     async def fetch_top_etfs(self, limit: int = 5) -> List[Dict[str, Any]]:
-        raise NotImplementedError("Fuyao ETF net-inflow is in-app only; route to backup")
+        raise NotImplementedError("Fuyao ETF net-inflow is in-app only; route to tencent")
 
     async def health_check(self) -> Dict[str, Any]:
         t0 = time.perf_counter()

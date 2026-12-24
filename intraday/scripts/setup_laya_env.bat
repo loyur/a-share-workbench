@@ -7,7 +7,7 @@ echo ============================================================
 echo.
 echo [说明] 推荐使用 Python 3.11 或 3.12 创建独立环境 .venv-laya
 echo        安装完成后运行: .venv-laya\Scripts\python scripts\laya_server.py
-echo        盘后微调运行:   .venv-laya\Scripts\python scripts\train_laya.py
+echo        盘后微调运行:   .venv-laya\Scripts\python scripts\train_laya_t0.py
 echo.
 py -3.12 --version >nul 2>&1
 if errorlevel 1 (

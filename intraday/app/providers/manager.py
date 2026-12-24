@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Coroutine, Dict, List, Literal, Tuple
 
-from .backup import TencentSinaBackupProvider
+from .backup import TencentProvider
 from .base import BaseMarketProvider
 from .fuyao import FuyaoProvider
 
@@ -61,14 +61,16 @@ class DualChannelManager:
 
     def __init__(self, cooldown_seconds: int = 180, fail_threshold: int = 2) -> None:
         self.primary: FuyaoProvider = FuyaoProvider()
-        self.backup: TencentSinaBackupProvider = TencentSinaBackupProvider()
+        self.backup: TencentProvider = TencentProvider()
         self.mode: RouteMode = "auto"
         self.cooldown_seconds = cooldown_seconds
         self.fail_threshold = fail_threshold
         self.active_channel: str = self.primary.name if self.primary.enabled else self.backup.name
         self.failover_events: List[Dict[str, str]] = []
-        self._cache: Dict[str, Tuple[float, Any, str]] = {}
+        # cache value: (fresh_until, stale_until, result, provider_name)
+        self._cache: Dict[str, Tuple[float, float, Any, str]] = {}
         self._inflight_locks: Dict[str, asyncio.Lock] = {}
+        self._bg_tasks: Dict[str, asyncio.Task[Any]] = {}
         self._max_cache_entries = 200
         self.metrics: Dict[str, ChannelMetrics] = {
             self.primary.name: ChannelMetrics(
@@ -130,13 +132,15 @@ class DualChannelManager:
             )
 
     def _get_order(self, prefer: Literal["backup", "primary"] = "backup") -> List[BaseMarketProvider]:
-        if self.mode == "primary":
-            return [self.primary]
         if self.mode == "backup":
             return [self.backup]
+        if self.mode == "primary":
+            # 仅对 Fuyao 支持的能力（prefer='primary'）强制走主通道不降级；
+            # Fuyao 不提供的分时/逐笔/ETF/板块资金仍路由至 backup，避免整个看板 503
+            return [self.primary] if prefer == "primary" else [self.backup]
         # Auto mode (智能混动):
-        # - prefer='primary': 优先同花顺 Fuyao 官方通道，不可用或冷却时降级腾讯+新浪
-        # - prefer='backup': 直接走已防封加固的腾讯+新浪（Fuyao不提供的分时/逐笔/板块资金）
+        # - prefer='primary': 优先同花顺 Fuyao 官方通道，不可用或冷却时降级腾讯财经
+        # - prefer='backup': 直接走腾讯财经（Fuyao不提供的分时/逐笔/ETF）
         now = time.monotonic()
         p_metric = self.metrics[self.primary.name]
         in_cooldown = now < p_metric.cooldown_until
@@ -155,12 +159,12 @@ class DualChannelManager:
         prefer: Literal["backup", "primary"] = "backup",
         allow_fallback: bool = True,
         force: bool = False,
+        stale_ttl: float = 0.0,
+        timeout: float | None = None,
     ) -> Tuple[Any, str]:
         full_key = f"{self.mode}:{prefer}:{cache_key}" if cache_key else None
-        if full_key and ttl > 0 and not force:
-            cached = self._cache.get(full_key)
-            if cached and time.monotonic() < cached[0]:
-                return cached[1], cached[2]
+        safe_stale_ttl = max(0.0, float(stale_ttl or 0.0))
+        safe_timeout = float(timeout) if (timeout is not None and timeout > 0) else None
 
         async def _fetch_and_cache() -> Tuple[Any, str]:
             providers = self._get_order(prefer=prefer)
@@ -175,7 +179,8 @@ class DualChannelManager:
                 metric = self.metrics[provider.name]
                 t0 = time.perf_counter()
                 try:
-                    result = await fn(provider)
+                    coro = fn(provider)
+                    result = await asyncio.wait_for(coro, timeout=safe_timeout) if safe_timeout else await coro
                     metric.latency_ms = round((time.perf_counter() - t0) * 1000, 1)
                     metric.ok = True
                     metric.success_count += 1
@@ -188,12 +193,17 @@ class DualChannelManager:
                     if prefer == "primary":
                         self.active_channel = provider.name
                     if full_key and ttl > 0:
+                        now_mono = time.monotonic()
                         if len(self._cache) >= self._max_cache_entries:
-                            now_mono = time.monotonic()
-                            self._cache = {k: v for k, v in self._cache.items() if v[0] > now_mono}
+                            self._cache = {k: v for k, v in self._cache.items() if v[1] > now_mono}
                             if len(self._cache) >= self._max_cache_entries:
                                 self._cache.clear()
-                        self._cache[full_key] = (time.monotonic() + ttl, result, provider.name)
+                        self._cache[full_key] = (
+                            now_mono + ttl,
+                            now_mono + ttl + safe_stale_ttl,
+                            result,
+                            provider.name,
+                        )
                     elif full_key and force:
                         self._cache.pop(full_key, None)
                     return result, provider.name
@@ -219,20 +229,66 @@ class DualChannelManager:
 
             raise RuntimeError(f"主备双通道均不可用 ({action_name}): {last_exc}")
 
+        def _get_lock(key: str) -> asyncio.Lock:
+            if len(self._inflight_locks) > self._max_cache_entries * 2:
+                self._inflight_locks = {
+                    k: v for k, v in self._inflight_locks.items() if v.locked()
+                }
+            return self._inflight_locks.setdefault(key, asyncio.Lock())
+
+        def _schedule_bg_refresh(key: str) -> None:
+            existing_task = self._bg_tasks.get(key)
+            if existing_task is not None and not existing_task.done():
+                return
+
+            async def _runner() -> None:
+                lock = _get_lock(key)
+                try:
+                    async with lock:
+                        cur = self._cache.get(key)
+                        if cur and time.monotonic() < cur[0]:
+                            return
+                        await _fetch_and_cache()
+                except Exception:
+                    pass
+                finally:
+                    self._bg_tasks.pop(key, None)
+
+            self._bg_tasks[key] = asyncio.create_task(_runner())
+
+        if full_key and ttl > 0 and not force:
+            cached = self._cache.get(full_key)
+            if cached:
+                now_mono = time.monotonic()
+                if now_mono < cached[0]:
+                    return cached[2], cached[3]
+                if safe_stale_ttl > 0 and now_mono < cached[1]:
+                    _schedule_bg_refresh(full_key)
+                    return cached[2], cached[3]
+
         if not full_key:
             return await _fetch_and_cache()
 
-        if len(self._inflight_locks) > self._max_cache_entries * 2:
-            self._inflight_locks = {
-                k: v for k, v in self._inflight_locks.items() if v.locked()
-            }
-        lock = self._inflight_locks.setdefault(full_key, asyncio.Lock())
+        lock = _get_lock(full_key)
         async with lock:
             if ttl > 0 and not force:
                 cached = self._cache.get(full_key)
-                if cached and time.monotonic() < cached[0]:
-                    return cached[1], cached[2]
-            return await _fetch_and_cache()
+                if cached:
+                    now_mono = time.monotonic()
+                    if now_mono < cached[0]:
+                        return cached[2], cached[3]
+                    if safe_stale_ttl > 0 and now_mono < cached[1]:
+                        _schedule_bg_refresh(full_key)
+                        return cached[2], cached[3]
+            try:
+                return await _fetch_and_cache()
+            except Exception:
+                if safe_stale_ttl > 0:
+                    stale = self._cache.get(full_key)
+                    if stale and time.monotonic() < stale[1]:
+                        self._record_event(f"[{action_name}] 刷新失败或超时，降级返回近期缓存")
+                        return stale[2], stale[3]
+                raise
 
     async def probe_all(self) -> Dict[str, Any]:
         p_res, b_res = await asyncio.gather(
@@ -252,6 +308,12 @@ class DualChannelManager:
         return self.get_status()
 
     async def close(self) -> None:
+        bg_tasks = [t for t in self._bg_tasks.values() if not t.done()]
+        self._bg_tasks.clear()
+        for t in bg_tasks:
+            t.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
         for prov in (self.primary, self.backup):
             close_fn = getattr(prov, "close", None)
             if callable(close_fn):

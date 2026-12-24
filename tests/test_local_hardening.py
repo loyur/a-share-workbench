@@ -324,6 +324,103 @@ class RenderLatestReportTests(unittest.TestCase):
         # 历史日期自身的报告照常生成
         self.assertTrue((self.reports_dir / "2026-12-16.html").exists())
 
+    def test_open_desktop_workbench_sends_token_and_preserves_state_on_403(self) -> None:
+        import urllib.error
+
+        state_file = Path(self.tmp.name) / ".desktop_server.json"
+        state_file.write_text(json.dumps({"port": 8765, "token": "secret-tok"}), encoding="utf-8")
+        seen_requests: list = []
+
+        class _Resp:
+            def __init__(self, status: int = 200) -> None:
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                return None
+
+        def _fake_urlopen_ok(req, timeout=2.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            seen_requests.append((url, dict(req.header_items()) if hasattr(req, "header_items") else {}))
+            return _Resp(200)
+
+        with mock.patch.object(render_report, "DESKTOP_STATE_PATH", state_file), \
+             mock.patch.object(render_report.urllib.request, "urlopen", side_effect=_fake_urlopen_ok), \
+             mock.patch.object(render_report.subprocess, "Popen") as mock_popen:
+            render_report.open_desktop_workbench("2026-12-17")
+
+        self.assertEqual(len(seen_requests), 2)
+        self.assertIn("/api/health", seen_requests[0][0])
+        self.assertIn("/api/focus", seen_requests[1][0])
+        hdrs_lower = {k.lower(): v for k, v in seen_requests[1][1].items()}
+        self.assertEqual(hdrs_lower.get("x-local-token"), "secret-tok")
+        mock_popen.assert_not_called()
+
+        # 若实例存活但 /api/focus 返回 403，不得删除状态文件或再拉起新窗口
+        def _fake_urlopen_403(req, timeout=2.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "/api/health" in url:
+                return _Resp(200)
+            err = urllib.error.HTTPError(url, 403, "Forbidden", hdrs={}, fp=None)
+            raise err
+
+        with mock.patch.object(render_report, "DESKTOP_STATE_PATH", state_file), \
+             mock.patch.object(render_report.urllib.request, "urlopen", side_effect=_fake_urlopen_403), \
+             mock.patch.object(render_report.subprocess, "Popen") as mock_popen:
+            render_report.open_desktop_workbench("2026-12-17")
+
+        self.assertTrue(state_file.exists(), "存活实例遭遇 403 不应删除 .desktop_server.json")
+        mock_popen.assert_not_called()
+
+    def test_intraday_process_manager_concurrent_ensure_started_single_popen(self) -> None:
+        mgr = server.IntradayProcessManager()
+        mgr.set_shared_token("tok-123")
+        online_flag = threading.Event()
+        popen_count = 0
+        popen_lock = threading.Lock()
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+        def _fake_popen(*args, **kwargs):
+            nonlocal popen_count
+            with popen_lock:
+                popen_count += 1
+            threading.Timer(0.15, online_flag.set).start()
+            return _FakeProc()
+
+        results: list[dict] = []
+        errors: list[Exception] = []
+
+        def _worker():
+            try:
+                results.append(mgr.ensure_started())
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.object(mgr, "is_available", return_value=True), \
+             mock.patch.object(mgr, "is_online", side_effect=lambda port=None: online_flag.is_set()), \
+             mock.patch.object(mgr, "is_laya_online", return_value=False), \
+             mock.patch.object(mgr, "_pick_port", return_value=8787), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen):
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5.0)
+            t2.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(popen_count, 1)
+        self.assertEqual(len(results), 2)
+        self.assertEqual({r["already_running"] for r in results}, {False, True})
+
 
 if __name__ == "__main__":
     unittest.main()

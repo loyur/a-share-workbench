@@ -185,7 +185,11 @@
         document.documentElement.setAttribute("data-theme", t);
         $("btnShellTheme").textContent = t === "dark" ? "☀" : "🌙";
         const rf = $("reviewFrame").contentWindow;
-        if (rf) rf.postMessage({ type: "set-theme", theme: t }, "*");
+        if (rf) rf.postMessage({ type: "set-theme", theme: t }, window.location.origin);
+        const inf = $("intradayFrame").contentWindow;
+        if (inf && state.intradayLoaded && state.intradayOrigin) {
+          inf.postMessage({ type: "set-theme", theme: t }, state.intradayOrigin);
+        }
       }
 
       function ensureReviewLoaded(dateIso = "") {
@@ -195,16 +199,18 @@
           $("reviewFrame").src = `/review?${q.toString()}`;
           state.reviewLoaded = true;
         } else if (dateIso) {
-          $("reviewFrame").contentWindow?.postMessage({ type: "select-date", date: dateIso }, "*");
+          $("reviewFrame").contentWindow?.postMessage({ type: "select-date", date: dateIso }, window.location.origin);
         }
       }
 
       async function ensureIntradayLoaded() {
         if (state.intradayLoaded) {
-          $("intradayFrame").contentWindow?.postMessage({ type: "visibility", active: true }, "*");
-          if (state.pendingStock) {
-            $("intradayFrame").contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, "*");
-            state.pendingStock = null;
+          if (state.intradayOrigin) {
+            $("intradayFrame").contentWindow?.postMessage({ type: "visibility", active: true }, state.intradayOrigin);
+            if (state.pendingStock) {
+              $("intradayFrame").contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, state.intradayOrigin);
+              state.pendingStock = null;
+            }
           }
           return;
         }
@@ -226,13 +232,17 @@
           const frame = $("intradayFrame");
           frame.onload = () => {
             $("intradayLoading").classList.add("hidden");
-            if (LOCAL_TOKEN && state.intradayOrigin) {
+            if (!state.intradayOrigin) return;
+            if (LOCAL_TOKEN) {
               frame.contentWindow?.postMessage({ type: "set-review-token", token: LOCAL_TOKEN }, state.intradayOrigin);
             }
-            frame.contentWindow?.postMessage({ type: "visibility", active: state.activeTab === "intraday" }, state.intradayOrigin || "*");
+            frame.contentWindow?.postMessage({ type: "set-theme", theme: state.theme }, state.intradayOrigin);
+            frame.contentWindow?.postMessage({ type: "visibility", active: state.activeTab === "intraday" }, state.intradayOrigin);
             if (state.pendingStock) {
               setTimeout(() => {
-                frame.contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, state.intradayOrigin || "*");
+                if (state.intradayOrigin) {
+                  frame.contentWindow?.postMessage({ type: "focus-stock", ...state.pendingStock }, state.intradayOrigin);
+                }
                 state.pendingStock = null;
               }, 350);
             }
@@ -255,8 +265,8 @@
           if (opts.stock) state.pendingStock = { code: opts.stock, name: opts.name || "" };
           await ensureIntradayLoaded();
         } else {
-          if (state.intradayLoaded) {
-            $("intradayFrame").contentWindow?.postMessage({ type: "visibility", active: false }, "*");
+          if (state.intradayLoaded && state.intradayOrigin) {
+            $("intradayFrame").contentWindow?.postMessage({ type: "visibility", active: false }, state.intradayOrigin);
           }
           ensureReviewLoaded(opts.date || "");
         }
@@ -275,20 +285,20 @@
         if (msg.type === "open-intraday-stock" && msg.code) {
           await switchTab("intraday", { stock: msg.code, name: msg.name || "" });
         } else if (msg.type === "watchlist-updated") {
-          if (state.intradayLoaded) {
+          if (state.intradayLoaded && state.intradayOrigin) {
             try {
               const res = await apiFetch("/api/watchlist");
               const data = await res.json();
-              $("intradayFrame").contentWindow?.postMessage({ type: "sync-watchlist", items: data.items || [] }, state.intradayOrigin || "*");
+              $("intradayFrame").contentWindow?.postMessage({ type: "sync-watchlist", items: data.items || [] }, state.intradayOrigin);
             } catch (_) {}
           }
         } else if (msg.type === "intraday-watchlist-changed") {
           if (state.reviewLoaded) {
-            $("reviewFrame").contentWindow?.postMessage({ type: "reload-watchlist" }, "*");
+            $("reviewFrame").contentWindow?.postMessage({ type: "reload-watchlist" }, window.location.origin);
           }
         } else if (msg.type === "note-appended") {
           if (state.reviewLoaded) {
-            $("reviewFrame").contentWindow?.postMessage({ type: "reload-note", date: msg.date }, "*");
+            $("reviewFrame").contentWindow?.postMessage({ type: "reload-note", date: msg.date }, window.location.origin);
           }
         }
       });

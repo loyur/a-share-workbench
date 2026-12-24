@@ -13,12 +13,10 @@ A股复盘工作台 - 自选股多引擎 AI 点评模块
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime
 import json
-import os
-import re
 import socket
-import sys
 import threading
 import time
 import urllib.parse
@@ -27,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from common import BASE_DIR, CONFIG_PATH, DATA_DIR, FileRunLock, atomic_write_json
+from common import CONFIG_LOCK_PATH, CONFIG_PATH, DATA_DIR, FileRunLock, atomic_write_json
 import llm_client
 import render_report
 
@@ -63,7 +61,7 @@ def load_ai_config() -> dict[str, Any]:
 
 def save_ai_config(patch: dict[str, Any]) -> dict[str, Any]:
     """原子更新 config.json 中的 ai_review 配置段，保留其他配置与未修改的 API Key"""
-    with FileRunLock("save_ai_config"):
+    with FileRunLock("save_ai_config", lock_path=CONFIG_LOCK_PATH):
         root_cfg = _read_json_safe(CONFIG_PATH)
         current = dict(DEFAULT_AI_CONFIG)
         existing_ai = root_cfg.get("ai_review")
@@ -89,6 +87,7 @@ def save_ai_config(patch: dict[str, Any]) -> dict[str, Any]:
             "ollama_base_url",
             "ollama_model",
             "timeout_sec",
+            "full_review_timeout_sec",
         ):
             if key in patch and patch[key] is not None:
                 val = patch[key]
@@ -98,6 +97,11 @@ def save_ai_config(patch: dict[str, Any]) -> dict[str, Any]:
                 elif key == "timeout_sec":
                     try:
                         current[key] = max(10, min(180, int(val)))
+                    except Exception:
+                        pass
+                elif key == "full_review_timeout_sec":
+                    try:
+                        current[key] = max(10, min(240, int(val)))
                     except Exception:
                         pass
                 else:
@@ -114,6 +118,21 @@ _HTTP_CLIENT_LOCK = threading.Lock()
 _HTTP_CLIENT: httpx.Client | None = None
 _OLLAMA_CACHE_LOCK = threading.Lock()
 _OLLAMA_PROBE_CACHE: dict[str, tuple[float, tuple[bool, list[str], str]]] = {}
+
+
+def _close_http_client() -> None:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        client = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_http_client)
 
 
 def _get_http_client() -> httpx.Client:
@@ -231,6 +250,33 @@ def _extract_json_payload(text: str) -> Any:
     return llm_client.extract_json_payload(text)
 
 
+_RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+
+
+def _post_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    json_body: dict[str, Any],
+    timeout: float,
+    max_retries: int = 1,
+) -> httpx.Response:
+    for attempt in range(max_retries + 1):
+        try:
+            resp = client.post(url, headers=headers, json=json_body, timeout=timeout)
+            if getattr(resp, "status_code", None) in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+                time.sleep(1.0)
+                continue
+            return resp
+        except (httpx.TimeoutException, httpx.NetworkError):
+            if attempt < max_retries:
+                time.sleep(1.0)
+                continue
+            raise
+    raise RuntimeError("LLM HTTP 请求失败")
+
+
 def _call_gemini(
     cfg: dict[str, Any],
     system_prompt: str,
@@ -242,7 +288,7 @@ def _call_gemini(
     )
     timeout = llm_client.resolve_timeout(cfg, timeout_override, default_sec=45.0)
     client = _get_http_client()
-    resp = client.post(url, headers=headers, json=payload, timeout=timeout)
+    resp = _post_with_retry(client, url, headers=headers, json_body=payload, timeout=timeout)
     resp.raise_for_status()
     text = llm_client.parse_gemini_response(resp.json())
     return text, f"Gemini ({model})"
@@ -259,10 +305,10 @@ def _call_openai_compat(
     )
     timeout = llm_client.resolve_timeout(cfg, timeout_override, default_sec=45.0)
     client = _get_http_client()
-    resp = client.post(url, headers=headers, json=body, timeout=timeout)
+    resp = _post_with_retry(client, url, headers=headers, json_body=body, timeout=timeout)
     if resp.status_code == 400 and "response_format" in resp.text:
         body.pop("response_format", None)
-        resp = client.post(url, headers=headers, json=body, timeout=timeout)
+        resp = _post_with_retry(client, url, headers=headers, json_body=body, timeout=timeout)
     resp.raise_for_status()
     text = llm_client.parse_openai_response(resp.json())
     return text, f"OpenAI兼容 ({model})"
@@ -379,13 +425,14 @@ def _pick_support_resistance(stock: dict[str, Any]) -> tuple[float | None, float
     ma5 = _to_float_or_none(stock.get("ma5"))
     ma10 = _to_float_or_none(stock.get("ma10"))
     ma20 = _to_float_or_none(stock.get("ma20"))
+    vwap_20d = _to_float_or_none(stock.get("vwap_20d"))
     low_20d = _to_float_or_none(stock.get("low_20d"))
     high_20d = _to_float_or_none(stock.get("high_20d"))
     sl = _to_float_or_none(stock.get("stop_loss_price"))
     tp = _to_float_or_none(stock.get("take_profit_price"))
 
-    supports = [v for v in (ma5, ma10, ma20, low_20d, sl) if v is not None and v <= close * 1.005]
-    resistances = [v for v in (ma5, ma10, ma20, high_20d, tp) if v is not None and v >= close * 1.005]
+    supports = [v for v in (ma5, ma10, ma20, vwap_20d, low_20d, sl) if v is not None and v <= close * 1.005]
+    resistances = [v for v in (ma5, ma10, ma20, vwap_20d, high_20d, tp) if v is not None and v >= close * 1.005]
 
     support = max(supports) if supports else round(close * 0.95, 2)
     resistance = min(resistances) if resistances else round(close * 1.05, 2)
@@ -607,6 +654,11 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         tech_bits.append(f"均线呈{ma_align or '均线震荡'}（MA5 {ma5:.2f}{ma10_txt} / MA20 {ma20:.2f}）{bias_txt}")
     if pos_20d is not None:
         tech_bits.append(f"位于近 20 日区间 {pos_20d:.1f}% 分位")
+    vwap_20d = _to_float_or_none(stock.get("vwap_20d"))
+    if vwap_20d is not None:
+        bias_vwap = _to_float_or_none(stock.get("bias_vwap20_pct"))
+        bv_txt = f"（乖离 {bias_vwap:+.2f}%）" if bias_vwap is not None else ""
+        tech_bits.append(f"20日成交量加权均成本 {vwap_20d:.2f} 元{bv_txt}")
     if alpha is not None:
         tech_bits.append(f"跑赢全A中位数 {alpha:+.2f}%" if alpha >= 0 else f"跑输全A中位数 {alpha:+.2f}%")
     if mf_wan is not None:
@@ -663,7 +715,7 @@ def _build_watchlist_prompts(date_iso: str, stocks: list[dict[str, Any]], market
     system_prompt = (
         "你是一位严谨、客观的 A 股量化技术分析研究员。请全程使用简体中文输出严格合法的 JSON。\n"
         "铁律：\n"
-        "1. 只能基于提供的精确行情、均线、量比、换手率、20日分位、乖离率、主力资金流与大盘背景做客观技术分析，严禁编造任何未提供的数字或未证实的公告新闻。\n"
+        "1. 只能基于提供的精确行情、均线、量比、换手率、20日分位、20日成交量加权均成本（vwap_20d）、乖离率、主力资金流与大盘背景做客观技术分析，严禁编造任何未提供的数字或未证实的公告新闻。\n"
         "2. 必须为传入的每一只自选股生成一条完整记录，不可遗漏。\n"
         "3. 严禁输出任何买卖操作指令（如建议买入/卖出/减仓/低吸/止损）或风险提示语，只做客观技术面拆解与未来 3-5 个交易日走势概率推演。\n"
         "4. `support_level` 和 `resistance_level` 必须输出数字（float，单位元）。\n"
@@ -769,56 +821,38 @@ def generate_watchlist_comments(
             "watchlist_comments": [],
         }
 
-    cfg = load_ai_config()
-    if provider_override and provider_override.strip().lower() in VALID_PROVIDERS:
-        cfg["provider"] = provider_override.strip().lower()
-
     fallbacks = {str(w["symbol"]): _generate_rule_comment(w, data_obj, now_str) for w in target_stocks}
-
-    prov = cfg["provider"]
-    if prov == "auto":
-        order = ["gemini", "openai", "ollama"]
-    elif prov == "rule":
-        order = []
-    else:
-        order = [prov]
 
     raw_by_sym: dict[str, dict[str, Any]] = {}
     used_engine = "内置量化规则引擎（兜底）"
     fallback_reasons: list[str] = []
 
-    if order:
-        sys_prompt, usr_prompt = _build_watchlist_prompts(date_iso, target_stocks, data_obj)
-        for p in order:
-            try:
-                if p == "gemini":
-                    if not cfg.get("gemini_api_key"):
-                        if prov == "gemini":
-                            fallback_reasons.append("Gemini API Key 未配置")
-                        continue
-                    text, label = _call_gemini(cfg, sys_prompt, usr_prompt)
-                elif p == "openai":
-                    if not cfg.get("openai_api_key"):
-                        if prov == "openai":
-                            fallback_reasons.append("OpenAI 兼容 API Key 未配置")
-                        continue
-                    text, label = _call_openai_compat(cfg, sys_prompt, usr_prompt)
-                elif p == "ollama":
-                    text, label = _call_ollama(cfg, sys_prompt, usr_prompt)
-                else:
-                    continue
+    if len(target_stocks) > 8:
+        batches = [target_stocks[i : i + 6] for i in range(0, len(target_stocks), 6)]
+    else:
+        batches = [target_stocks]
 
-                parsed = _extract_json_payload(text)
-                items_list = parsed.get("watchlist_comments") if isinstance(parsed, dict) else parsed
-                if not isinstance(items_list, list):
-                    raise ValueError("返回 JSON 缺少 watchlist_comments 数组")
+    last_llm_engine = ""
+    for batch in batches:
+        sys_prompt, usr_prompt = _build_watchlist_prompts(date_iso, batch, data_obj)
+        parsed, batch_engine, batch_fb = call_configured_llm(
+            sys_prompt,
+            usr_prompt,
+            provider_override=provider_override,
+        )
+        if parsed is not None:
+            items_list = parsed.get("watchlist_comments") if isinstance(parsed, dict) else parsed
+            if isinstance(items_list, list):
                 for it in items_list:
                     if isinstance(it, dict) and it.get("symbol"):
                         raw_by_sym[str(it["symbol"]).strip()] = it
-                used_engine = label
-                break
-            except Exception as exc:
-                fallback_reasons.append(f"{p}: {str(exc)[:140]}")
+                last_llm_engine = batch_engine
+            else:
+                fallback_reasons.append("返回 JSON 缺少 watchlist_comments 数组")
+        elif batch_fb:
+            fallback_reasons.append(batch_fb)
+    if raw_by_sym and last_llm_engine:
+        used_engine = last_llm_engine
 
     new_comments: list[dict[str, Any]] = []
     for w in target_stocks:
@@ -851,7 +885,7 @@ def generate_watchlist_comments(
         atomic_write_json(ana_path, ana_obj)
 
     if rerender:
-        render_report.render_date(date_iso, rebuild_archive=True)
+        render_report.render_date(date_iso, rebuild_archive=(target_set is None))
 
     return {
         "ok": True,

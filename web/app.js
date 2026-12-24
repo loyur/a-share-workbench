@@ -16,6 +16,8 @@
     lastAutoCompletedCount: 0,
     autoSyncPollTimer: null,
     activeEventSource: null,
+    reportAbort: null,
+    reportReqSeq: 0,
     charts: { turnover: null, sentiment: null, heatmap: null },
   };
 
@@ -57,9 +59,17 @@
   }
 
   async function api(url, opts = {}) {
-    const headers = new Headers(opts.headers || {});
+    const { timeoutMs, ...fetchOpts } = opts;
+    const headers = new Headers(fetchOpts.headers || {});
     if (LOCAL_TOKEN) headers.set("X-Local-Token", LOCAL_TOKEN);
-    const res = await fetch(url, { ...opts, headers });
+    const isLongAi = url.includes("/api/ai/review") || url.includes("/api/watchlist/ai-review");
+    const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : (isLongAi ? 0 : 30000);
+    let signal = fetchOpts.signal;
+    if (effectiveTimeout > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      const timeoutSig = AbortSignal.timeout(effectiveTimeout);
+      signal = signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSig]) : (signal || timeoutSig);
+    }
+    const res = await fetch(url, { ...fetchOpts, headers, signal });
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
@@ -192,13 +202,25 @@
   }
 
   async function loadReport(dateIso) {
+    if (state.reportAbort) state.reportAbort.abort();
+    const ctrl = new AbortController();
+    state.reportAbort = ctrl;
+    const reqSeq = ++state.reportReqSeq;
+
     state.currentDate = dateIso;
     $("currentDateBadge").textContent = dateIso;
     if (state.datesInfo && !highlightActiveDate(dateIso)) {
       renderDateList(state.datesInfo);
     }
 
-    const rep = await api(`/api/report/${dateIso}`);
+    let rep;
+    try {
+      rep = await api(`/api/report/${dateIso}`, { signal: ctrl.signal });
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      throw err;
+    }
+    if (reqSeq !== state.reportReqSeq) return;
     state.currentReport = rep;
 
     $("noteDateLabel").textContent = dateIso;
@@ -434,6 +456,7 @@
             mf1dHtml ? `<span>主力净流 ${mf1dHtml}</span>` : "",
             mf5dHtml ? `<span>5日主力 ${mf5dHtml}</span>` : "",
             w.pos_20d_pct != null ? `<span>20日分位 <b>${fmtNum(w.pos_20d_pct, 1)}%</b></span>` : "",
+            w.vwap_20d != null ? `<span>20日均成本 <b>${fmtNum(w.vwap_20d)}</b>${w.bias_vwap20_pct != null ? ` <span class="${pctCls(w.bias_vwap20_pct)}">(${fmtPct(w.bias_vwap20_pct)})</span>` : ""}</span>` : "",
             w.alpha_vs_median_pct != null ? `<span>超额 <b class="${pctCls(w.alpha_vs_median_pct)}">${fmtPct(w.alpha_vs_median_pct)}</b></span>` : "",
             w.ma_alignment ? `<span>均线 <b>${esc(w.ma_alignment)}</b></span>` : "",
             w.lhb ? `<span class="up-text"><b>龙虎榜</b></span>` : "",
@@ -1187,6 +1210,7 @@
     };
 
     window.addEventListener("message", async (e) => {
+      if (e.origin !== window.location.origin) return;
       const msg = e.data || {};
       if (msg.type === "set-theme" && msg.theme) {
         applyTheme(msg.theme);

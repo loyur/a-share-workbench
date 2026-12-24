@@ -11,11 +11,6 @@ import httpx
 from .base import BaseMarketProvider, CORE_ETFS, CORE_ETF_GROUPS, CORE_INDICES, INDEX_MAP, normalize_stock_code
 
 
-SINA_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Referer": "https://finance.sina.com.cn/",
-}
-
 QQ_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
     "Referer": "https://gu.qq.com/",
@@ -45,7 +40,7 @@ def _parse_qq_lines(text: str) -> Dict[str, List[str]]:
 
 
 def parse_qq_tick_page(text: str) -> List[Dict[str, Any]]:
-    """Parse one Tencent detail page: v_detail_data_sz300840=[0,"idx/HH:MM:SS/price/chg/vol/amt/B|..."]."""
+    """Parse one Tencent detail page: v_detail_data_sh600519=[0,"idx/HH:MM:SS/price/chg/vol/amt/B|..."]."""
     m = re.search(r'"([^"]*)"', text or "")
     if not m or not m.group(1):
         return []
@@ -78,11 +73,11 @@ def parse_qq_tick_page(text: str) -> List[Dict[str, Any]]:
     return ticks
 
 
-class TencentSinaBackupProvider(BaseMarketProvider):
-    """Backup Channel: Tencent Finance (quotes/minute/ticks) + Sina Finance (sector & stock capital flow)."""
+class TencentProvider(BaseMarketProvider):
+    """High-speed Market Provider: Tencent Finance (quotes/minute/ticks/ETFs/search)."""
 
-    name = "tencent_sina"
-    label = "腾讯+新浪（主力高速通道）"
+    name = "tencent"
+    label = "腾讯财经（高速行情通道）"
     role = "backup"
 
     def __init__(self, timeout: float = 3.5) -> None:
@@ -92,14 +87,38 @@ class TencentSinaBackupProvider(BaseMarketProvider):
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=12),
         )
         self._tick_page_cache: Dict[str, Dict[int, List[Dict[str, Any]]]] = {}
-        self._sina_sem = asyncio.Semaphore(2)
-        self._sina_flow_cache: Dict[str, Tuple[float, Dict[str, float]]] = {}
-        self._sina_cooldown_until: float = 0.0
         self.tick_max_init_pages = 35
         self.tick_concurrency = 3
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    async def _get_with_retry(
+        self,
+        url: str,
+        params: Dict[str, Any] | None = None,
+        timeout: float | None = None,
+        retries: int = 2,
+    ) -> httpx.Response:
+        max_attempts = max(1, int(retries))
+        req_timeout = self.timeout if timeout is None else timeout
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                resp = await self._client.get(
+                    url, params=params, headers=QQ_HEADERS, timeout=req_timeout
+                )
+                resp.raise_for_status()
+                return resp
+            except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                last_exc = exc
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(0.15)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Tencent request failed: {url}")
 
     async def fetch_yesterday_volume(self) -> float:
         """Return previous trading day's combined SH+SZ volume (in hands) for volume comparison."""
@@ -108,11 +127,9 @@ class TencentSinaBackupProvider(BaseMarketProvider):
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sz399001,day,,,2,qfq",
         ]
         r_sh, r_sz = await asyncio.gather(
-            self._client.get(urls[0], headers=QQ_HEADERS, timeout=self.timeout),
-            self._client.get(urls[1], headers=QQ_HEADERS, timeout=self.timeout),
+            self._get_with_retry(urls[0]),
+            self._get_with_retry(urls[1]),
         )
-        r_sh.raise_for_status()
-        r_sz.raise_for_status()
         sh_days = r_sh.json().get("data", {}).get("sh000001", {}).get("day", [])
         sz_days = r_sz.json().get("data", {}).get("sz399001", {}).get("day", [])
         # Pick the second-to-last bar (yesterday) when >= 2 bars exist
@@ -125,13 +142,11 @@ class TencentSinaBackupProvider(BaseMarketProvider):
         q = query.strip()
         if not q:
             return []
-        resp = await self._client.get(
+        resp = await self._get_with_retry(
             "https://smartbox.gtimg.cn/s3/",
             params={"v": 2, "t": "gp", "c": 1, "q": q},
-            headers=QQ_HEADERS,
             timeout=2.5,
         )
-        resp.raise_for_status()
         raw = resp.text.strip()
         if '="' not in raw:
             return []
@@ -170,48 +185,20 @@ class TencentSinaBackupProvider(BaseMarketProvider):
 
     async def _fetch_qq_quotes(self, symbols: List[str]) -> Dict[str, List[str]]:
         url = f"https://qt.gtimg.cn/q={','.join(symbols)}"
-        resp = await self._client.get(url, headers=QQ_HEADERS, timeout=self.timeout)
-        resp.raise_for_status()
+        resp = await self._get_with_retry(url)
         text = resp.content.decode("gbk", errors="ignore")
         parsed = _parse_qq_lines(text)
         if not parsed:
             raise RuntimeError("Tencent Finance returned empty quote payload")
         return parsed
 
-    async def _fetch_sina_sectors(self, fenlei: int, asc: int, num: int = 30) -> List[Dict[str, Any]]:
-        if time.monotonic() < self._sina_cooldown_until:
-            raise RuntimeError("Sina Finance cooling down after rate limit")
-        url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
-        params = {
-            "page": 1,
-            "num": num,
-            "sort": "netamount",
-            "asc": asc,
-            "fenlei": fenlei,
-        }
-        async with self._sina_sem:
-            await asyncio.sleep(random.uniform(0.05, 0.12))
-            resp = await self._client.get(url, params=params, headers=SINA_HEADERS, timeout=self.timeout)
-        if resp.status_code in (403, 429, 456):
-            self._sina_cooldown_until = time.monotonic() + 120.0
-            raise RuntimeError(f"Sina Finance anti-bot status {resp.status_code}")
-        resp.raise_for_status()
-        data = resp.json()
-        if not isinstance(data, list):
-            raise RuntimeError("Sina Finance sector flow returned invalid payload")
-        return data
-
     async def fetch_indices_and_breadth(self) -> Dict[str, Any]:
         symbols = [f"{item['market']}{item['code']}" for item in CORE_INDICES]
-        qq_task = self._fetch_qq_quotes(symbols)
-        sina_task = self._fetch_sina_sectors(fenlei=0, asc=0, num=60)
-        qq_map, sina_sectors = await asyncio.gather(qq_task, sina_task, return_exceptions=True)
-
-        if isinstance(qq_map, Exception):
-            raise qq_map
+        qq_map = await self._fetch_qq_quotes(symbols)
 
         indices: List[Dict[str, Any]] = []
         total_turnover = 0.0
+        up_idx = down_idx = flat_idx = 0
 
         for meta in CORE_INDICES:
             sym = f"{meta['market']}{meta['code']}"
@@ -226,6 +213,12 @@ class TencentSinaBackupProvider(BaseMarketProvider):
             amount = _safe_float(parts[37]) * 10000.0
             if meta["code"] in ("000001", "399001"):
                 total_turnover += amount
+            if pct > 0.05:
+                up_idx += 1
+            elif pct < -0.05:
+                down_idx += 1
+            else:
+                flat_idx += 1
 
             indices.append(
                 {
@@ -241,34 +234,27 @@ class TencentSinaBackupProvider(BaseMarketProvider):
                 }
             )
 
-        up_sec = down_sec = flat_sec = 0
-        if not isinstance(sina_sectors, Exception):
-            for s in sina_sectors:
-                chg_r = _safe_float(s.get("avg_changeratio"))
-                if chg_r > 0.0005:
-                    up_sec += 1
-                elif chg_r < -0.0005:
-                    down_sec += 1
-                else:
-                    flat_sec += 1
-        total_sec = up_sec + down_sec + flat_sec
-        up_ratio = round(up_sec / total_sec * 100, 1) if total_sec else 50.0
+        total_idx = up_idx + down_idx + flat_idx
+        up_ratio = round(up_idx / total_idx * 100.0, 1) if total_idx else 50.0
 
         return {
             "indices": indices,
             "breadth": {
-                "up": up_sec,
-                "down": down_sec,
-                "flat": flat_sec,
-                "total": total_sec,
+                "up": up_idx,
+                "down": down_idx,
+                "flat": flat_idx,
+                "total": total_idx,
                 "up_ratio": up_ratio,
                 "limit_up": 0,
                 "limit_down": 0,
+                "broken_limit": 0,
+                "seal_rate_pct": 0.0,
                 "strong_up": 0,
                 "strong_down": 0,
                 "total_turnover": total_turnover,
                 "estimated": True,
-                "note": "备选通道按全市场行业板块涨跌统计广度",
+                "limit_exact": False,
+                "note": "仅腾讯通道（核心指数广度，无精准涨跌停）",
             },
         }
 
@@ -288,8 +274,7 @@ class TencentSinaBackupProvider(BaseMarketProvider):
                 sym, code, fallback_name, is_stock = norm["symbol"], norm["code"], norm["code"], True
 
         url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={sym}"
-        resp = await self._client.get(url, headers=QQ_HEADERS, timeout=self.timeout)
-        resp.raise_for_status()
+        resp = await self._get_with_retry(url)
         payload = resp.json()
 
         node = payload.get("data", {}).get(sym, {})
@@ -343,8 +328,7 @@ class TencentSinaBackupProvider(BaseMarketProvider):
             return {"code": stock_code, "pre_close": 0.0, "has_ticks": False, "source": "tencent", "ticks": []}
         sym = norm["symbol"]
         tl_url = f"https://stock.gtimg.cn/data/index.php?appn=detail&action=timeline&c={sym}"
-        resp = await self._client.get(tl_url, headers=QQ_HEADERS, timeout=self.timeout)
-        resp.raise_for_status()
+        resp = await self._get_with_retry(tl_url)
         tl_text = resp.text
         m_date = re.search(r"\[(\d{8})\s*,", tl_text)
         m_pages = re.search(r'"([^"]*)"', tl_text)
@@ -377,7 +361,7 @@ class TencentSinaBackupProvider(BaseMarketProvider):
         async def _fetch_page(p_idx: int) -> tuple[int, List[Dict[str, Any]]]:
             url = f"https://stock.gtimg.cn/data/index.php?appn=detail&action=data&c={sym}&p={p_idx}"
             async with sem:
-                await asyncio.sleep(random.uniform(0.04, 0.09))
+                await asyncio.sleep(random.uniform(0.03, 0.07))
                 r = await self._client.get(url, headers=QQ_HEADERS, timeout=self.timeout)
                 r.raise_for_status()
                 return p_idx, parse_qq_tick_page(r.text)
@@ -403,119 +387,36 @@ class TencentSinaBackupProvider(BaseMarketProvider):
             "ticks": all_ticks,
         }
 
-    async def fetch_market_flow(self) -> Dict[str, Any]:
-        sina_sectors = await self._fetch_sina_sectors(fenlei=0, asc=0, num=80)
-        total_net = sum(_safe_float(row.get("netamount")) for row in sina_sectors)
-
-        return {
-            "summary": {
-                "main": round(total_net, 2),
-                "super": None,
-                "large": None,
-                "medium": None,
-                "small": None,
-                "breakdown_available": False,
-                "recent_15m_delta": 0.0,
-                "has_intraday_series": False,
-                "note": "备选通道仅汇总新浪全行业当日主力净流入，无真实超大/大/中/小单分档数据",
-            },
-            "series": [],
-        }
-
-    async def fetch_sector_flows(self, kind: str = "industry", limit: int = 12) -> Dict[str, Any]:
-        fenlei = 0 if kind == "industry" else 1
-        in_task = self._fetch_sina_sectors(fenlei=fenlei, asc=0, num=limit)
-        out_task = self._fetch_sina_sectors(fenlei=fenlei, asc=1, num=limit)
-        in_rows, out_rows = await asyncio.gather(in_task, out_task)
-
-        def parse_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-            return [
-                {
-                    "code": str(r.get("category", "")),
-                    "name": str(r.get("name", "")),
-                    "pct": round(_safe_float(r.get("avg_changeratio")) * 100, 2),
-                    "main_net": round(_safe_float(r.get("netamount")), 2),
-                    "main_ratio": round(_safe_float(r.get("ratioamount")) * 100, 2),
-                    "leader": str(r.get("ts_name", "") or "-"),
-                    "leader_pct": round(_safe_float(r.get("ts_changeratio")) * 100, 2),
-                }
-                for r in rows
-            ]
-
-        return {
-            "kind": kind,
-            "inflow": parse_rows(in_rows),
-            "outflow": parse_rows(out_rows),
-        }
-
-    async def _fetch_sina_stock_flow(self, symbol: str) -> Dict[str, float]:
-        now = time.monotonic()
-        cached = self._sina_flow_cache.get(symbol)
-        if cached and now < cached[0]:
-            return cached[1]
-        if now < self._sina_cooldown_until:
-            return cached[1] if cached else {"main_net": 0.0, "main_ratio": 0.0}
-
-        url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs"
-        try:
-            async with self._sina_sem:
-                await asyncio.sleep(random.uniform(0.06, 0.14))
-                resp = await self._client.get(
-                    url,
-                    params={"daima": symbol, "num": 1},
-                    headers=SINA_HEADERS,
-                    timeout=2.5,
-                )
-            if resp.status_code in (403, 429, 456):
-                self._sina_cooldown_until = time.monotonic() + 120.0
-                return cached[1] if cached else {"main_net": 0.0, "main_ratio": 0.0}
-            resp.raise_for_status()
-            rows = resp.json()
-            if isinstance(rows, list) and rows:
-                row = rows[0]
-                res = {
-                    "main_net": round(_safe_float(row.get("netamount")), 2),
-                    "main_ratio": round(_safe_float(row.get("ratioamount")) * 100, 2),
-                }
-                if len(self._sina_flow_cache) >= 150:
-                    self._sina_flow_cache = {k: v for k, v in self._sina_flow_cache.items() if v[0] > now}
-                    if len(self._sina_flow_cache) >= 150:
-                        self._sina_flow_cache.clear()
-                self._sina_flow_cache[symbol] = (now + 45.0, res)
-                return res
-        except Exception:
-            pass
-        return cached[1] if cached else {"main_net": 0.0, "main_ratio": 0.0}
-
     async def fetch_watchlist(self, codes: List[str]) -> List[Dict[str, Any]]:
         normalized = [n for c in codes if (n := normalize_stock_code(c)) is not None]
         if not normalized:
             return []
         quote_syms = [item["symbol"] for item in normalized]
+        qq_map = await self._fetch_qq_quotes(quote_syms)
 
-        qq_task = self._fetch_qq_quotes(quote_syms)
-        flow_tasks = [self._fetch_sina_stock_flow(item["symbol"]) for item in normalized]
-        qq_map, *flow_list = await asyncio.gather(qq_task, *flow_tasks)
-
-        flow_map = {item["symbol"]: fl for item, fl in zip(normalized, flow_list)}
         results = []
         for item in normalized:
             parts = qq_map.get(item["symbol"], [])
             if len(parts) < 39:
                 continue
-            fl = flow_map.get(item["symbol"], {"main_net": 0.0, "main_ratio": 0.0})
+            price = _safe_float(parts[3])
+            outer = _safe_float(parts[7])
+            inner = _safe_float(parts[8])
+            amount = _safe_float(parts[37]) * 10000.0
+            main_net = round((outer - inner) * 100.0 * price, 2)
+            main_ratio = round(main_net / amount * 100.0, 2) if amount > 0 else 0.0
             results.append(
                 {
                     "code": item["code"],
                     "symbol": item["symbol"],
                     "name": parts[1] or item["code"],
-                    "price": round(_safe_float(parts[3]), 2),
+                    "price": round(price, 2),
                     "change": round(_safe_float(parts[31]), 2),
                     "pct": round(_safe_float(parts[32]), 2),
                     "turnover_rate": round(_safe_float(parts[38]), 2),
-                    "amount": round(_safe_float(parts[37]) * 10000.0, 2),
-                    "main_net": fl["main_net"],
-                    "main_ratio": fl["main_ratio"],
+                    "amount": round(amount, 2),
+                    "main_net": main_net,
+                    "main_ratio": main_ratio,
                 }
             )
         return results
@@ -597,3 +498,7 @@ class TencentSinaBackupProvider(BaseMarketProvider):
             return {"ok": True, "latency_ms": round((time.perf_counter() - t0) * 1000, 1), "error": None}
         except Exception as exc:
             return {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000, 1), "error": str(exc)}
+
+
+# Backward-compatible alias
+TencentSinaBackupProvider = TencentProvider

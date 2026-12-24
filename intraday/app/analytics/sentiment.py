@@ -153,16 +153,17 @@ def compute_bull_bear_analysis(
     indices: List[Dict[str, Any]],
     breadth: Dict[str, Any],
     flow_summary: Dict[str, Any],
-    industry_flows: Dict[str, Any],
+    industry_flows: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """
     Quantify intraday A-share bull/bear strength (0-100) from 4 dimensions:
-      1. Index Momentum (25%)
-      2. Market Breadth / Up Ratio (30%)
-      3. Main Capital Net Flow (30%)
-      4. Limit-Up / Sector Consensus (15%)
+      1. Index Momentum (30%)
+      2. Market Breadth / Up Ratio (20%)
+      3. Broad-ETF / Main Capital Flow (25%)
+      4. Limit-Up Ecosystem & Seal Rate (25%)
     """
     idx_map = {item["code"]: item for item in indices}
+    ind_flows = industry_flows if isinstance(industry_flows, dict) else {}
 
     # 1. Index momentum score (0-100): weighted avg of SH, SZ, ChiNext, CSI1000
     weighted_pct = (
@@ -174,37 +175,48 @@ def compute_bull_bear_analysis(
     # +/- 2.0% maps to 100 / 0
     index_score = _clamp(50.0 + weighted_pct * 25.0)
 
-    # 2. Breadth score (0-100): smooth slightly on estimated sector breadth to avoid score jumps
+    # 2. Breadth score (0-100): smooth slightly on estimated breadth to avoid score jumps
     up_ratio = float(breadth.get("up_ratio", 50.0))
     if breadth.get("estimated"):
         breadth_score = _clamp(50.0 + (up_ratio - 50.0) * 0.95)
     else:
         breadth_score = _clamp(50.0 + (up_ratio - 50.0) * 1.25)
 
-    # 3. Main capital flow score (0-100): +/- 25B RMB (250亿) maps to +/- 50 points
+    # 3. Capital flow score (0-100): prefer broad-ETF net ratio when present, else legacy main net (亿)
     main_net_yi = float(flow_summary.get("main", 0.0)) / 1e8
     super_raw = flow_summary.get("super")
     super_net_yi = (float(super_raw) / 1e8) if super_raw is not None else None
     recent_15m_yi = float(flow_summary.get("recent_15m_delta", 0.0)) / 1e8
-    flow_score = _clamp(50.0 + main_net_yi * 0.20 + recent_15m_yi * 0.60)
+    etf_net_ratio = flow_summary.get("etf_net_ratio")
+    if etf_net_ratio is not None:
+        flow_score = _clamp(50.0 + float(etf_net_ratio) * 3.5 + recent_15m_yi * 0.80)
+    else:
+        flow_score = _clamp(50.0 + main_net_yi * 0.20 + recent_15m_yi * 0.60)
 
-    # 4. Limit-up / sector consensus score (0-100)
+    # 4. Limit-up ecosystem score (0-100): exact limit-up/down + seal rate when available
     limit_up = int(breadth.get("limit_up", 0))
     limit_down = int(breadth.get("limit_down", 0))
+    seal_rate_pct = float(breadth.get("seal_rate_pct", 0.0) or 0.0)
     has_exact_limits = bool(breadth.get("limit_exact")) or not breadth.get("estimated")
     if has_exact_limits and (limit_up + limit_down) > 0:
         lu_ratio = limit_up / (limit_up + limit_down)
-        consensus_score = _clamp(lu_ratio * 100.0)
+        if seal_rate_pct > 0:
+            consensus_score = _clamp(lu_ratio * 100.0 * 0.70 + seal_rate_pct * 0.30)
+        else:
+            consensus_score = _clamp(lu_ratio * 100.0)
     else:
-        top_in = industry_flows.get("inflow", [])[:5]
-        pos_cnt = sum(1 for s in top_in if float(s.get("pct", 0.0)) > 0)
-        consensus_score = _clamp(30.0 + pos_cnt * 14.0)
+        top_in = ind_flows.get("inflow", [])[:5]
+        if top_in:
+            pos_cnt = sum(1 for s in top_in if float(s.get("pct", 0.0)) > 0)
+            consensus_score = _clamp(30.0 + pos_cnt * 14.0)
+        else:
+            consensus_score = _clamp(50.0 + (up_ratio - 50.0) * 0.8)
 
     total_score = round(
-        index_score * 0.25
-        + breadth_score * 0.30
-        + flow_score * 0.30
-        + consensus_score * 0.15,
+        index_score * 0.30
+        + breadth_score * 0.20
+        + flow_score * 0.25
+        + consensus_score * 0.25,
         1,
     )
 
@@ -235,25 +247,41 @@ def compute_bull_bear_analysis(
     signals: List[Dict[str, str]] = []
     sh_pct = idx_map.get("000001", {}).get("pct", 0.0)
 
-    if sh_pct > 0.2 and main_net_yi > 50:
-        signals.append({"type": "bull", "title": "量价资金共振", "detail": f"上证 +{sh_pct:.2f}% 且主力净流入 {main_net_yi:+.1f} 亿，上涨基础较扎实"})
-    elif sh_pct > 0.3 and main_net_yi < -80:
-        signals.append({"type": "warn", "title": "指数背离警示", "detail": f"上证上涨 {sh_pct:+.2f}% 但主力净流出 {abs(main_net_yi):.1f} 亿，谨防拉权重出货"})
-    elif sh_pct < -0.3 and main_net_yi > 30:
-        signals.append({"type": "bull", "title": "逆势吸筹信号", "detail": f"指数回调但主力逆势净流入 {main_net_yi:+.1f} 亿，大资金逢低承接"})
+    if sh_pct > 0.2 and main_net_yi > (3.0 if etf_net_ratio is not None else 50.0):
+        flow_name = "宽基ETF净申购" if etf_net_ratio is not None else "主力净流入"
+        signals.append({"type": "bull", "title": "量价资金共振", "detail": f"上证 +{sh_pct:.2f}% 且{flow_name} {main_net_yi:+.1f} 亿，上涨基础较扎实"})
+    elif sh_pct > 0.3 and main_net_yi < (-5.0 if etf_net_ratio is not None else -80.0):
+        flow_name = "宽基ETF净卖出" if etf_net_ratio is not None else "主力净流出"
+        signals.append({"type": "warn", "title": "指数背离警示", "detail": f"上证上涨 {sh_pct:+.2f}% 但{flow_name} {abs(main_net_yi):.1f} 亿，谨防拉权重出货"})
+    elif sh_pct < -0.3 and main_net_yi > (3.0 if etf_net_ratio is not None else 30.0):
+        flow_name = "宽基ETF逆势净买" if etf_net_ratio is not None else "主力逆势净流入"
+        signals.append({"type": "bull", "title": "逆势吸筹信号", "detail": f"指数回调但{flow_name} {main_net_yi:+.1f} 亿，大资金逢低承接"})
 
-    if recent_15m_yi >= 15:
-        signals.append({"type": "bull", "title": "近15分钟主力急拉", "detail": f"近15分钟两市主力净流入 {recent_15m_yi:+.1f} 亿，短线进攻意愿增强"})
-    elif recent_15m_yi <= -15:
-        signals.append({"type": "bear", "title": "近15分钟主力砸盘", "detail": f"近15分钟两市主力净流出 {abs(recent_15m_yi):.1f} 亿，注意短线回落风险"})
+    if recent_15m_yi >= (5.0 if etf_net_ratio is not None else 15.0):
+        signals.append({"type": "bull", "title": "近15分钟资金急拉", "detail": f"近15分钟资金净流入变化 {recent_15m_yi:+.1f} 亿，短线进攻意愿增强"})
+    elif recent_15m_yi <= (-5.0 if etf_net_ratio is not None else -15.0):
+        signals.append({"type": "bear", "title": "近15分钟资金撤离", "detail": f"近15分钟资金净流出变化 {abs(recent_15m_yi):.1f} 亿，注意短线回落风险"})
 
-    if up_ratio >= 65:
-        signals.append({"type": "bull", "title": "赚钱效应扩散", "detail": f"上涨占比达 {up_ratio:.1f}%，市场普涨格局清晰"})
+    if has_exact_limits and (limit_up + limit_down) > 0:
+        seal_tip = f"，封板率 {seal_rate_pct:.1f}%" if seal_rate_pct > 0 else ""
+        if seal_rate_pct >= 80 and limit_up >= 50:
+            signals.append({"type": "bull", "title": "涨停生态活跃", "detail": f"涨停 {limit_up} 家 / 跌停 {limit_down} 家{seal_tip}，短线接力情绪强"})
+        elif limit_down >= 20 or (seal_rate_pct > 0 and seal_rate_pct < 60):
+            signals.append({"type": "bear", "title": "炸板亏钱效应升温", "detail": f"涨停 {limit_up} 家 / 跌停 {limit_down} 家{seal_tip}，警惕高位兑现"})
+        else:
+            signals.append({"type": "info", "title": "涨停生态跟踪", "detail": f"涨停 {limit_up} 家 / 跌停 {limit_down} 家{seal_tip}"})
+    elif up_ratio >= 65:
+        signals.append({"type": "bull", "title": "赚钱效应扩散", "detail": f"红盘占比达 {up_ratio:.1f}%，市场普涨格局清晰"})
     elif up_ratio <= 35:
-        signals.append({"type": "bear", "title": "亏钱效应蔓延", "detail": f"上涨占比仅 {up_ratio:.1f}%，多数个股承压"})
+        signals.append({"type": "bear", "title": "亏钱效应蔓延", "detail": f"红盘占比仅 {up_ratio:.1f}%，多数标的承压"})
 
-    top_in = industry_flows.get("inflow", [])
-    top_out = industry_flows.get("outflow", [])
+    if style_diff > 0.35:
+        signals.append({"type": "info", "title": "风格偏向中小盘", "detail": f"中证1000({zz1000_pct:+.2f}%)强于沪深300({hs300_pct:+.2f}%) {style_diff:+.2f}%"})
+    elif style_diff < -0.35:
+        signals.append({"type": "info", "title": "风格偏向大盘蓝筹", "detail": f"沪深300({hs300_pct:+.2f}%)强于中证1000({zz1000_pct:+.2f}%) {-style_diff:+.2f}%"})
+
+    top_in = ind_flows.get("inflow", [])
+    top_out = ind_flows.get("outflow", [])
     if top_in:
         leaders = "、".join(s["name"] for s in top_in[:3])
         signals.append({"type": "info", "title": "主力进攻主线", "detail": f"资金净流入居前：{leaders}"})
@@ -267,10 +295,10 @@ def compute_bull_bear_analysis(
         "regime_color": regime_color,
         "summary": summary,
         "dimensions": [
-            {"name": "指数动能", "score": round(index_score, 1), "weight": "25%"},
-            {"name": "市场广度", "score": round(breadth_score, 1), "weight": "30%"},
-            {"name": "主力资金", "score": round(flow_score, 1), "weight": "30%"},
-            {"name": "题材情绪", "score": round(consensus_score, 1), "weight": "15%"},
+            {"name": "指数动能", "score": round(index_score, 1), "weight": "30%"},
+            {"name": "市场广度", "score": round(breadth_score, 1), "weight": "20%"},
+            {"name": "宽基资金", "score": round(flow_score, 1), "weight": "25%"},
+            {"name": "涨停生态", "score": round(consensus_score, 1), "weight": "25%"},
         ],
         "style": {
             "label": style_label,

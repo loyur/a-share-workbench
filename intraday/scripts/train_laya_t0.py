@@ -1,10 +1,10 @@
 """
 Dedicated 5-minute K-line High-Sell / Low-Buy (高抛低吸) RLCD trainer for Laya (`models/laya_t0`).
 Targets:
-  - IM0 (中证1000股指期货主力合约)
-  - 300840 (酷特智能)
+  - 000852 (中证1000指数)
+  - 自选股列表 (默认 600519 贵州茅台)
 Workflow:
-  1. Incrementally sync & merge 5m OHLCV bars into data/kline_5m/ (baostock 6m for 300840 + Sina latest for IM0/300840)
+  1. Incrementally sync & merge 5m OHLCV bars into data/kline_5m/ (baostock 6m for stocks + Tencent mkline latest for 000852/stocks)
   2. Build multi-factor 5m state text + future 20-min (4 bars) true return labels (Bullish=低吸, Neutral=观望, Bearish=高抛)
   3. Strictly balance the 3 classes & chronologically split 80% train / 20% holdout validation
   4. Fine-tune on RTX 3060 via Laya RLCD, evaluate Macro-F1 & high-confidence precision vs previous checkpoint
@@ -48,10 +48,45 @@ INSTRUCTIONS = (
     "Bullish means low-buy opportunity, Bearish means high-sell opportunity, Neutral means hold/wait."
 )
 
-SINA_HEADERS = {
+QQ_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    "Referer": "https://finance.sina.com.cn/",
+    "Referer": "https://gu.qq.com/",
 }
+
+
+def _fetch_qq_5m_bars(sym: str, datalen: int = 320) -> List[Dict[str, Any]]:
+    """Fetch recent 5-minute OHLCV bars via Tencent mkline."""
+    with httpx.Client(timeout=10.0, headers=QQ_HEADERS) as c:
+        r = c.get(
+            "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
+            params={"param": f"{sym},m5,,{max(60, int(datalen))}"},
+        )
+        r.raise_for_status()
+        node = r.json().get("data", {}).get(sym, {})
+        raw_bars = node.get("m5", [])
+        out: List[Dict[str, Any]] = []
+        for row in raw_bars:
+            if len(row) < 6:
+                continue
+            ts = str(row[0])
+            if len(ts) >= 12 and ts[:12].isdigit():
+                dt = f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}:00"
+                t_hhmm = f"{ts[8:10]}:{ts[10:12]}"
+            else:
+                dt = ts
+                t_hhmm = ts[-8:-3] if len(ts) >= 8 else ts
+            out.append(
+                {
+                    "full_time": dt,
+                    "time": t_hhmm,
+                    "open": float(row[1]),
+                    "close": float(row[2]),
+                    "high": float(row[3]),
+                    "low": float(row[4]),
+                    "volume": float(row[5]),
+                }
+            )
+        return out
 
 
 def _infer_market(code: str) -> str | None:
@@ -142,7 +177,7 @@ def resolve_target_stocks(
     wl_targets = load_watchlist_targets(watchlist_path)
     if wl_targets:
         return wl_targets
-    return [("300840", "sz", "酷特智能")]
+    return [("600519", "sh", "贵州茅台")]
 
 
 def _load_csv_bars(path: Path) -> Dict[str, Dict[str, Any]]:
@@ -185,38 +220,22 @@ def _save_csv_bars(path: Path, bars_map: Dict[str, Dict[str, Any]]) -> List[Dict
 
 
 def sync_im0_5m(kline_dir: Path = KLINE_DIR, skip_sync: bool = False) -> List[Dict[str, Any]]:
-    path = kline_dir / "IM0.csv"
+    """Sync CSI 1000 (000852) 5m K-lines via Tencent mkline (keeps function name for CLI/test compat)."""
+    path = kline_dir / "000852.csv"
     bars_map = _load_csv_bars(path)
     if skip_sync:
         return [bars_map[k] for k in sorted(bars_map.keys())]
     try:
-        with httpx.Client(timeout=10.0, headers=SINA_HEADERS) as c:
-            r = c.get(
-                "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_IM0_5=/InnerFuturesNewService.getFewMinLine",
-                params={"symbol": "IM0", "type": 5},
-            )
-            r.raise_for_status()
-            m = re.search(r"\((\[.*\])\)", r.text, re.S)
-            if m:
-                for row in json.loads(m.group(1)):
-                    dt = str(row["d"])
-                    bars_map[dt] = {
-                        "full_time": dt,
-                        "time": dt[-8:-3],
-                        "open": float(row["o"]),
-                        "high": float(row["h"]),
-                        "low": float(row["l"]),
-                        "close": float(row["c"]),
-                        "volume": float(row["v"]),
-                    }
+        for b in _fetch_qq_5m_bars("sh000852", datalen=320):
+            bars_map[b["full_time"]] = b
     except Exception as exc:
-        print(f"[WARN] IM0 Sina sync failed: {exc}")
+        print(f"[WARN] 000852 Tencent 5m sync failed: {exc}")
     return _save_csv_bars(path, bars_map)
 
 
 def sync_stock_5m(
-    code: str = "300840",
-    market: str = "sz",
+    code: str = "600519",
+    market: str = "sh",
     months: int = 6,
     kline_dir: Path = KLINE_DIR,
     skip_sync: bool = False,
@@ -262,31 +281,12 @@ def sync_stock_5m(
         except Exception as exc:
             print(f"[WARN] baostock sync for {code} failed: {exc}")
 
-    # 2. Merge latest intraday 1023 bars from Sina
+    # 2. Merge latest intraday 5m bars from Tencent mkline
     try:
-        with httpx.Client(timeout=10.0, headers=SINA_HEADERS) as c:
-            r = c.get(
-                "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_k=/CN_MarketDataService.getKLineData",
-                params={"symbol": f"{market}{code}", "scale": 5, "ma": "no", "datalen": 1023},
-            )
-            r.raise_for_status()
-            m = re.search(r"\((\[.*\])\)", r.text, re.S)
-            if m:
-                for row in json.loads(m.group(1)):
-                    dt = str(row["day"])
-                    if len(dt) == 16:
-                        dt += ":00"
-                    bars_map[dt] = {
-                        "full_time": dt,
-                        "time": dt[-8:-3],
-                        "open": float(row["open"]),
-                        "high": float(row["high"]),
-                        "low": float(row["low"]),
-                        "close": float(row["close"]),
-                        "volume": float(row["volume"]) / 100.0,
-                    }
+        for b in _fetch_qq_5m_bars(f"{market}{code}", datalen=320):
+            bars_map[b["full_time"]] = b
     except Exception as exc:
-        print(f"[WARN] Sina 5m sync for {code} failed: {exc}")
+        print(f"[WARN] Tencent 5m sync for {code} failed: {exc}")
 
     return _save_csv_bars(path, bars_map)
 
@@ -424,9 +424,11 @@ def build_incremental_dataset(
     val_replay_per_class: int = 30,
     min_new_samples: int = 12,
     embargo_bars: int = 4,
+    current_week: bool = False,
 ) -> Dict[str, Any]:
     """
-    Split samples into newly arrived bars (since watermark) + small balanced historical replay.
+    Split samples into newly arrived bars (since watermark, or full current week when current_week=True)
+    + small balanced historical replay.
     Prevents redundant full-history retraining while avoiding single-day class collapse & forgetting.
     """
     ordered = sorted(all_samples, key=lambda x: x["full_time"])
@@ -434,22 +436,46 @@ def build_incremental_dataset(
         return {"new_samples": [], "hist_samples": [], "train_rows": [], "val_rows": [], "skip_reason": "无有效5m样本"}
 
     watermark = last_bar_time or {}
-    if watermark:
-        new_samples = [s for s in ordered if s["full_time"] > str(watermark.get(s["code"], ""))]
-        hist_samples = [s for s in ordered if s["full_time"] <= str(watermark.get(s["code"], ""))]
+    if current_week:
+        if watermark:
+            fresh_since_wm = [s for s in ordered if s["full_time"] > str(watermark.get(s["code"], ""))]
+            if len(fresh_since_wm) < min_new_samples:
+                return {
+                    "new_samples": fresh_since_wm,
+                    "hist_samples": ordered,
+                    "train_rows": [],
+                    "val_rows": [],
+                    "skip_reason": f"自上次训练以来仅新增 {len(fresh_since_wm)} 条5m样本（需 >= {min_new_samples} 条），跳过本次周度增量微调。",
+                }
+        latest_date = date.fromisoformat(max(s["full_time"][:10] for s in ordered))
+        week_monday_str = (latest_date - timedelta(days=latest_date.weekday())).isoformat()
+        new_samples = [s for s in ordered if s["full_time"][:10] >= week_monday_str]
+        hist_samples = [s for s in ordered if s["full_time"][:10] < week_monday_str]
+        if len(new_samples) < min_new_samples:
+            return {
+                "new_samples": new_samples,
+                "hist_samples": hist_samples,
+                "train_rows": [],
+                "val_rows": [],
+                "skip_reason": f"当周（{week_monday_str} 起）仅 {len(new_samples)} 条5m样本（需 >= {min_new_samples} 条），跳过本次周度增量微调。",
+            }
     else:
-        latest_day = max(s["full_time"][:10] for s in ordered)
-        new_samples = [s for s in ordered if s["full_time"][:10] == latest_day]
-        hist_samples = [s for s in ordered if s["full_time"][:10] < latest_day]
+        if watermark:
+            new_samples = [s for s in ordered if s["full_time"] > str(watermark.get(s["code"], ""))]
+            hist_samples = [s for s in ordered if s["full_time"] <= str(watermark.get(s["code"], ""))]
+        else:
+            latest_day = max(s["full_time"][:10] for s in ordered)
+            new_samples = [s for s in ordered if s["full_time"][:10] == latest_day]
+            hist_samples = [s for s in ordered if s["full_time"][:10] < latest_day]
 
-    if len(new_samples) < min_new_samples:
-        return {
-            "new_samples": new_samples,
-            "hist_samples": hist_samples,
-            "train_rows": [],
-            "val_rows": [],
-            "skip_reason": f"自上次训练以来仅新增 {len(new_samples)} 条5m样本（需 >= {min_new_samples} 条），跳过本次增量微调。",
-        }
+        if len(new_samples) < min_new_samples:
+            return {
+                "new_samples": new_samples,
+                "hist_samples": hist_samples,
+                "train_rows": [],
+                "val_rows": [],
+                "skip_reason": f"自上次训练以来仅新增 {len(new_samples)} 条5m样本（需 >= {min_new_samples} 条），跳过本次增量微调。",
+            }
 
     new_train, new_val = split_with_embargo(new_samples, train_ratio=0.8, embargo_bars=embargo_bars)
     hist_train_pool, hist_val_pool = split_with_embargo(hist_samples, train_ratio=0.8, embargo_bars=embargo_bars)
@@ -600,12 +626,13 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Directory containing kline_5m/ & datasets/")
     parser.add_argument("--models-dir", type=Path, default=MODELS_DIR, help="Directory containing laya_base / laya_t0")
     parser.add_argument("--skip-sync", action="store_true", help="Skip online Sina/baostock sync and train from local/Drive CSVs")
-    parser.add_argument("--full", action="store_true", help="Force full-history retrain from laya_base instead of daily incremental update")
-    parser.add_argument("--epochs", type=int, default=None, help="Fine-tuning epochs (default: 1 incremental / 3 full)")
+    parser.add_argument("--full", action="store_true", help="Force full-history retrain from laya_base instead of incremental update")
+    parser.add_argument("--current-week", action="store_true", help="In incremental mode, include all trading days of the current week (Monday to latest bar)")
+    parser.add_argument("--epochs", type=int, default=None, help="Fine-tuning epochs (default: 2 incremental / 3 full)")
     parser.add_argument("--micro-batch", type=int, default=8, help="Micro batch size (default: 8; Colab L4/A100 can use 16-32)")
     parser.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps (default: 2)")
-    parser.add_argument("--encoder-lr", type=float, default=None, help="Encoder learning rate (default: 5e-6 incremental / 1.5e-5 full)")
-    parser.add_argument("--head-lr", type=float, default=None, help="Decision head learning rate (default: 2e-5 incremental / 5e-5 full)")
+    parser.add_argument("--encoder-lr", type=float, default=None, help="Encoder learning rate (default: 8e-6 incremental / 1.5e-5 full)")
+    parser.add_argument("--head-lr", type=float, default=None, help="Decision head learning rate (default: 3e-5 incremental / 5e-5 full)")
     parser.add_argument("--max-per-class", type=int, default=420, help="Max balanced samples per class in full mode (default: 420)")
     parser.add_argument("--replay-per-class", type=int, default=40, help="Historical replay samples per class in incremental mode (default: 40)")
     parser.add_argument("--min-new-samples", type=int, default=12, help="Minimum new 5m samples required to trigger incremental update (default: 12)")
@@ -631,24 +658,29 @@ def _run_pipeline(args: argparse.Namespace) -> None:
     t0_candidate_dir = models_dir / "laya_t0_candidate"
 
     is_incremental = (not args.full) and t0_active_dir.exists()
-    epochs = args.epochs if args.epochs is not None else (1 if is_incremental else 3)
-    encoder_lr = args.encoder_lr if args.encoder_lr is not None else (5e-6 if is_incremental else 1.5e-5)
-    head_lr = args.head_lr if args.head_lr is not None else (2e-5 if is_incremental else 5e-5)
+    epochs = args.epochs if args.epochs is not None else (2 if is_incremental else 3)
+    encoder_lr = args.encoder_lr if args.encoder_lr is not None else (8e-6 if is_incremental else 1.5e-5)
+    head_lr = args.head_lr if args.head_lr is not None else (3e-5 if is_incremental else 5e-5)
 
     embargo_bars = args.embargo_bars if args.embargo_bars is not None else args.horizon_bars
     target_stocks = resolve_target_stocks(args.codes, watchlist_path=args.watchlist_file)
     target_desc = "、".join(f"{nm}({c})" for c, _, nm in target_stocks)
 
     mode_label = "离线读取已有" if args.skip_sync else "同步"
-    train_mode_cn = "每日增量(新K线+少量回放)" if is_incremental else "全量冷启动"
-    print(f"[1/5] {mode_label} IM0 与自选标的 [{target_desc}] 历史5分钟K线 [模式={train_mode_cn}] (dir={kline_dir})...")
+    if is_incremental and args.current_week:
+        train_mode_cn = "每周增量(当周全交易日+历史回放)"
+    elif is_incremental:
+        train_mode_cn = "增量微调(新K线+少量回放)"
+    else:
+        train_mode_cn = "全量冷启动"
+    print(f"[1/5] {mode_label} 中证1000(000852) 与自选标的 [{target_desc}] 历史5分钟K线 [模式={train_mode_cn}] (dir={kline_dir})...")
     im_bars = sync_im0_5m(kline_dir=kline_dir, skip_sync=args.skip_sync)
-    print(f"      IM0 5m: {len(im_bars)} 根 ({im_bars[0]['full_time'][:10] if im_bars else '-'} ~ {im_bars[-1]['full_time'][:10] if im_bars else '-'})")
+    print(f"      000852 5m: {len(im_bars)} 根 ({im_bars[0]['full_time'][:10] if im_bars else '-'} ~ {im_bars[-1]['full_time'][:10] if im_bars else '-'})")
 
     all_samples = build_samples_from_bars(
-        "IM0", "中证1000期指主力(IM)", im_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.im_threshold
+        "000852", "中证1000", im_bars, horizon_bars=args.horizon_bars, ret_threshold_pct=args.im_threshold
     )
-    last_bar_time: Dict[str, str] = {"IM0": im_bars[-1]["full_time"] if im_bars else ""}
+    last_bar_time: Dict[str, str] = {"000852": im_bars[-1]["full_time"] if im_bars else ""}
     for code, mkt, name in target_stocks:
         s_bars = sync_stock_5m(code, mkt, months=6, kline_dir=kline_dir, skip_sync=args.skip_sync)
         print(f"      {code} {name} 5m: {len(s_bars)} 根 ({s_bars[0]['full_time'][:10] if s_bars else '-'} ~ {s_bars[-1]['full_time'][:10] if s_bars else '-'})")
@@ -668,6 +700,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
             val_replay_per_class=30,
             min_new_samples=args.min_new_samples,
             embargo_bars=embargo_bars,
+            current_week=args.current_week,
         )
         if inc["skip_reason"]:
             print(f"[SKIP] {inc['skip_reason']}")
@@ -761,7 +794,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         state_path,
         {
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": "incremental" if is_incremental else "full",
+            "mode": ("weekly_incremental" if args.current_week else "incremental") if is_incremental else "full",
             "status": "promoted" if promoted else "rollback",
             "old_macro_f1": round(old_m["macro_f1"], 4),
             "new_macro_f1": round(new_m["macro_f1"], 4),
