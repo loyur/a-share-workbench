@@ -588,13 +588,35 @@ def score_raw_from_model(model: Dict[str, Any], features: List[float]) -> float:
     return score
 
 
-def predict_proba_from_model(model: Dict[str, Any], features: List[float]) -> Tuple[float, float]:
+def resolve_side_calibration(model: Dict[str, Any], side: Optional[str] = None) -> Dict[str, float]:
+    """Return Platt calibration & thresholds for a side ('buy'/'sell'), falling back to global."""
+    base = {
+        "platt_a": float(model.get("platt_a", 1.0)),
+        "platt_b": float(model.get("platt_b", 0.0)),
+        "base_rate": float(model.get("base_rate", 0.38)),
+        "pass_threshold": float(model.get("pass_threshold", 0.50)),
+        "strong_threshold": float(model.get("strong_threshold", 0.60)),
+    }
+    side_map = model.get("side_calibration")
+    if side in ("buy", "sell") and isinstance(side_map, dict):
+        sc = side_map.get(side)
+        if isinstance(sc, dict):
+            for k in ("platt_a", "platt_b", "base_rate", "pass_threshold", "strong_threshold"):
+                if sc.get(k) is not None:
+                    base[k] = float(sc[k])
+    return base
+
+
+def predict_proba_from_model(
+    model: Dict[str, Any],
+    features: List[float],
+    side: Optional[str] = None,
+) -> Tuple[float, float]:
     """Return `(calibrated_prob, raw_prob)` from a serialized GBDT model dict."""
     raw_score = score_raw_from_model(model, features)
     raw_prob = _sigmoid(raw_score)
-    platt_a = float(model.get("platt_a", 1.0))
-    platt_b = float(model.get("platt_b", 0.0))
-    calib_prob = _sigmoid(platt_a * raw_score + platt_b)
+    cal = resolve_side_calibration(model, side)
+    calib_prob = _sigmoid(cal["platt_a"] * raw_score + cal["platt_b"])
     return calib_prob, raw_prob
 
 
@@ -692,7 +714,13 @@ class GbdtT0Filter:
                 "trained_at": trained_at,
             }
 
-        prob, raw_prob = predict_proba_from_model(model, feat_row["features"])
+        side_str = "buy" if cand_side > 0.0 else "sell"
+        cal = resolve_side_calibration(model, side_str)
+        pass_thr = cal["pass_threshold"]
+        strong_thr = cal["strong_threshold"]
+        base_rate = cal["base_rate"]
+
+        prob, raw_prob = predict_proba_from_model(model, feat_row["features"], side=side_str)
         prob_pct = int(round(prob * 100.0))
         passed = prob >= pass_thr
         strong = prob >= strong_thr
@@ -700,7 +728,7 @@ class GbdtT0Filter:
 
         return {
             "in_candidate": True,
-            "side": "buy" if cand_side > 0.0 else "sell",
+            "side": side_str,
             "prob": round(prob, 4),
             "prob_pct": prob_pct,
             "raw_prob": round(raw_prob, 4),
@@ -722,12 +750,20 @@ class GbdtT0Filter:
                 "model_path": str(self.model_path),
                 "trained_at": "",
                 "pass_threshold": None,
+                "side_thresholds": None,
                 "metrics": {},
             }
+        side_map = self._model.get("side_calibration")
+        side_thresholds: Optional[Dict[str, float]] = None
+        if isinstance(side_map, dict):
+            st_buy = resolve_side_calibration(self._model, "buy")["pass_threshold"]
+            st_sell = resolve_side_calibration(self._model, "sell")["pass_threshold"]
+            side_thresholds = {"buy": st_buy, "sell": st_sell}
         return {
             "ready": True,
             "model_path": str(self.model_path),
             "trained_at": str(self._model.get("trained_at", "")),
             "pass_threshold": self._model.get("pass_threshold"),
+            "side_thresholds": side_thresholds,
             "metrics": dict(self._model.get("metrics") or {}),
         }

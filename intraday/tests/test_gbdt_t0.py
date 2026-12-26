@@ -14,12 +14,15 @@ from app.analytics.gbdt_t0 import (
     GbdtT0Filter,
     extract_5m_features_series,
     extract_5m_features_single,
+    resolve_side_calibration,
 )
 from app.analytics.intraday_t0 import analyze_5m_t0_signal
+from app.analytics.training_store import TrainingStore
 from app.main import app
 from scripts.train_gbdt_t0 import (
     build_candidate_samples,
     fit_platt_calibration,
+    fit_side_platt_calibration,
     parse_args as parse_gbdt_args,
     resolve_target_stocks,
     run_walk_forward_cv,
@@ -330,6 +333,136 @@ class GbdtT0Tests(unittest.TestCase):
             empty_wl = Path(tmp) / "missing.md"
             self.assertEqual(resolve_target_stocks(watchlist_path=empty_wl), [("600519", "sh", "贵州茅台")])
 
+    def test_side_platt_calibration_and_inference(self) -> None:
+        raw_scores = [(-0.8 if i % 2 == 0 else 0.9) for i in range(120)]
+        sides = [1.0 if i < 60 else -1.0 for i in range(120)]
+        # Buy side has higher win rate than sell side
+        y = [
+            (1 if (i % 2 == 1 or i % 6 == 0) else 0) if i < 60 else (1 if i % 2 == 1 else 0)
+            for i in range(120)
+        ]
+        cal = fit_side_platt_calibration(raw_scores, y, sides, min_side_samples=30)
+        self.assertIn("side_calibration", cal)
+        self.assertIn("buy", cal["side_calibration"])
+        self.assertIn("sell", cal["side_calibration"])
+
+        model_dict = {
+            "version": 3,
+            "feature_names": list(FEATURE_NAMES),
+            "edges": [[] for _ in FEATURE_NAMES],
+            "trees": [{"v": 0.0}],
+            "init_score": 0.0,
+            "lr": 0.05,
+            "platt_a": 1.0,
+            "platt_b": 0.0,
+            "base_rate": 0.35,
+            "pass_threshold": 0.44,
+            "strong_threshold": 0.50,
+            "side_calibration": {
+                "buy": {"platt_a": 1.0, "platt_b": 0.2, "base_rate": 0.40, "pass_threshold": 0.48, "strong_threshold": 0.55},
+                "sell": {"platt_a": 1.0, "platt_b": -0.3, "base_rate": 0.30, "pass_threshold": 0.45, "strong_threshold": 0.52},
+            },
+        }
+        self.assertAlmostEqual(resolve_side_calibration(model_dict, "buy")["pass_threshold"], 0.48)
+        self.assertAlmostEqual(resolve_side_calibration(model_dict, "sell")["pass_threshold"], 0.45)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            mp = Path(tmp) / "gbdt_side.json"
+            mp.write_text(json.dumps(model_dict), encoding="utf-8")
+            filt = GbdtT0Filter(model_path=mp, mtime_check_interval=0.0)
+            pred = filt.predict(_make_bars(40, drop_tail=True))
+            self.assertIsNotNone(pred)
+            self.assertTrue(pred["in_candidate"])
+            self.assertEqual(pred["side"], "buy")
+            self.assertAlmostEqual(pred["pass_threshold"], 0.48)
+            self.assertAlmostEqual(pred["base_rate"], 0.40)
+            st = filt.get_status()
+            self.assertEqual(st["side_thresholds"], {"buy": 0.48, "sell": 0.45})
+
+    def test_training_store_live_signal_evaluation_and_summary(self) -> None:
+        import sqlite3
+        from datetime import date, timedelta
+
+        d = (date.today() - timedelta(days=1)).isoformat()
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = Path(tmp) / "exp.db"
+            kline_dir = Path(tmp) / "kline_5m"
+            kline_dir.mkdir(parents=True, exist_ok=True)
+
+            # Create legacy DB without eval_* columns to verify safe migration
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                f"""
+                CREATE TABLE t0_daily_signals (
+                    dedup_key TEXT PRIMARY KEY,
+                    trade_date TEXT NOT NULL,
+                    triggered_at TEXT NOT NULL,
+                    bar_time TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    win_rate INTEGER NOT NULL,
+                    price REAL NOT NULL,
+                    advice_text TEXT NOT NULL,
+                    reasons TEXT DEFAULT ''
+                );
+                INSERT INTO t0_daily_signals VALUES
+                    ('{d}_300840_10:00_buy', '{d}', '10:00:05', '10:00', '300840', '酷特智能', '强低吸信号', 'buy', 55, 20.0, '', ''),
+                    ('{d}_300840_10:40_buy', '{d}', '10:40:05', '10:40', '300840', '酷特智能', '强低吸信号', 'buy', 52, 20.0, '', ''),
+                    ('{d}_300840_13:30_sell', '{d}', '13:30:05', '13:30', '300840', '酷特智能', '强高抛信号', 'sell', 54, 20.0, '', '');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            # Build CSV where:
+            # 10:00 buy -> rallies to 20.60 (+3.0%) -> tp / hit
+            # 10:40 buy -> drops to 19.40 (-3.0%) -> sl / miss
+            # 13:30 sell -> drops to 19.50 (+2.5% favorable) -> tp / hit
+            csv_lines = ["full_time,open,high,low,close,volume"]
+            def _add(hhmm: str, p: float, hi: float | None = None, lo: float | None = None) -> None:
+                h = p + 0.05 if hi is None else hi
+                l = p - 0.05 if lo is None else lo
+                csv_lines.append(f"{d} {hhmm}:00,{p:.2f},{h:.2f},{l:.2f},{p:.2f},1000")
+
+            for mm in ("09:50", "09:55", "10:00"):
+                _add(mm, 20.0)
+            _add("10:05", 20.1, hi=20.2, lo=19.98)
+            _add("10:10", 20.5, hi=20.6, lo=20.1)
+            for mm in ("10:15", "10:20", "10:25", "10:30", "10:35", "10:40"):
+                _add(mm, 20.0)
+            _add("10:45", 19.8, hi=20.02, lo=19.7)
+            _add("10:50", 19.5, hi=19.8, lo=19.4)
+            for mm in ("10:55", "11:00", "11:05", "11:10", "13:20", "13:25", "13:30"):
+                _add(mm, 20.0)
+            _add("13:35", 19.8, hi=20.02, lo=19.7)
+            _add("13:40", 19.6, hi=19.8, lo=19.5)
+            for mm in ("13:45", "13:50", "13:55", "14:00"):
+                _add(mm, 19.5)
+            (kline_dir / "300840.csv").write_text("\n".join(csv_lines), encoding="utf-8")
+
+            store = TrainingStore(db_path=db_path)
+            r1 = store.evaluate_pending_signals(kline_dir=kline_dir, horizon_bars=6, atr_mult=1.2)
+            self.assertEqual(r1["checked"], 3)
+            self.assertEqual(r1["newly_evaluated"], 3)
+            self.assertEqual(r1["hits"], 2)
+            self.assertEqual(r1["misses"], 1)
+
+            # Second run must be idempotent
+            r2 = store.evaluate_pending_signals(kline_dir=kline_dir, horizon_bars=6, atr_mult=1.2)
+            self.assertEqual(r2["checked"], 0)
+            self.assertEqual(r2["newly_evaluated"], 0)
+
+            summary = store.get_live_eval_summary(days=30)
+            self.assertEqual(summary["evaluated"], 3)
+            self.assertEqual(summary["hits"], 2)
+            self.assertEqual(summary["misses"], 1)
+            self.assertAlmostEqual(summary["hit_rate_pct"], 66.7)
+            self.assertEqual(summary["by_side"]["buy"]["evaluated"], 2)
+            self.assertEqual(summary["by_side"]["sell"]["evaluated"], 1)
+            self.assertAlmostEqual(summary["by_side"]["sell"]["hit_rate_pct"], 100.0)
+
     def test_api_t0_scan_includes_gbdt_status_and_reload_endpoint(self) -> None:
         bars = _make_bars(35, fmt="csv", drop_tail=True)
         client = TestClient(app)
@@ -354,6 +487,7 @@ class GbdtT0Tests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertIn("gbdt_status", body)
+        self.assertIn("live_eval", body)
         self.assertTrue(body["gbdt_status"]["ready"])
         self.assertFalse(body["focus_stock"]["alert_now"])
         self.assertEqual(body["focus_stock"]["win_rate"], 31)

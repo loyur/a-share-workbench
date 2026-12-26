@@ -1509,20 +1509,44 @@
     showToast("复盘快照已导出", `已下载 A股复盘_${dateStr}.md`, "info");
   }
 
-  function renderAiStatus(aiStatus, gbdtStatus) {
+  function formatGbdtTooltip(gbdtStatus, liveEval) {
+    if (!gbdtStatus || !gbdtStatus.ready) return "";
+    const parts = [];
+    const m = gbdtStatus.metrics || {};
+    if (m.auc != null) parts.push(`AUC:${Number(m.auc).toFixed(3)}`);
+    if (m.top20_precision != null) parts.push(`Top20%:${(Number(m.top20_precision) * 100).toFixed(1)}%`);
+    if (m.pass_precision != null) parts.push(`过阈胜率:${(Number(m.pass_precision) * 100).toFixed(1)}%(${m.pass_count ?? 0})`);
+    const st = gbdtStatus.side_thresholds;
+    if (st && st.buy != null && st.sell != null) {
+      parts.push(`阈值 吸${Math.round(Number(st.buy) * 100)}%/抛${Math.round(Number(st.sell) * 100)}%`);
+    } else if (gbdtStatus.pass_threshold != null) {
+      parts.push(`阈值:${Math.round(Number(gbdtStatus.pass_threshold) * 100)}%`);
+    }
+    if (liveEval && liveEval.evaluated > 0) {
+      const hr = liveEval.hit_rate_pct != null ? `${liveEval.hit_rate_pct}%` : "--";
+      const ar = liveEval.avg_ret_pct != null ? `${liveEval.avg_ret_pct >= 0 ? "+" : ""}${liveEval.avg_ret_pct}%` : "--";
+      parts.push(`30d实盘:${hr} 均${ar}(${liveEval.evaluated}笔)`);
+    }
+    if (gbdtStatus.trained_at) parts.push(`训练:${gbdtStatus.trained_at}`);
+    return parts.join(" | ");
+  }
+
+  function renderAiStatus(aiStatus, gbdtStatus, liveEval) {
     const badge = document.getElementById("aiEngineBadge");
     if (badge) {
+      const gbdtTip = formatGbdtTooltip(gbdtStatus, liveEval);
       if (aiStatus && aiStatus.cloud_configured) {
         badge.textContent = `云端LLM: ${aiStatus.cloud_model}`;
         badge.className = "badge badge-bull";
-        badge.title = `工作台统一云端 LLM (${aiStatus.cloud_provider})`;
+        badge.title = `工作台统一云端 LLM (${aiStatus.cloud_provider})${gbdtTip ? ` · GBDT: ${gbdtTip}` : ""}`;
       } else if (aiStatus && aiStatus.ollama_online) {
         badge.textContent = `Ollama: ${aiStatus.model}`;
         badge.className = "badge badge-bull";
+        if (gbdtTip) badge.title = `GBDT: ${gbdtTip}`;
       } else if (gbdtStatus && gbdtStatus.ready) {
         badge.textContent = "GBDT T+0 在线";
         badge.className = "badge badge-bull";
-        badge.title = gbdtStatus.trained_at ? `训练时间: ${gbdtStatus.trained_at}` : "models/gbdt_t0.json";
+        badge.title = gbdtTip || "models/gbdt_t0.json";
       } else {
         badge.textContent = "内置极速引擎 (GBDT待训练)";
         badge.className = "badge badge-info";
@@ -1605,8 +1629,15 @@
         const namePart = isIm ? "" : `${escapeHtml(h.name)} `;
         const clickable = !isIm && h.code ? `data-code="${escapeHtml(h.code)}"` : "";
         const activeMark = !isIm && h.code === state.selectedStock ? " style=\"box-shadow:0 0 0 1px #60a5fa;\"" : "";
+        let evalTip = "";
+        if (h.eval_status && h.realized_ret_pct != null) {
+          const retVal = Number(h.realized_ret_pct);
+          const sign = retVal >= 0 ? "+" : "";
+          const stMap = { hit: "命中", miss: "止损/反向", flat: "持平" };
+          evalTip = ` · 30m实盘 ${sign}${retVal.toFixed(2)}% (${stMap[h.eval_status] || h.eval_status})`;
+        }
         return `
-          <span class="t0-hist-chip ${cls}" ${clickable}${activeMark} title="${escapeHtml(h.time)} ${escapeHtml(h.name)} ${escapeHtml(h.action)}(${escapeHtml(h.win_rate)}%) · 触发价 ${Number(h.price || 0).toFixed(2)} · ${escapeHtml(h.advice_text || "")}">
+          <span class="t0-hist-chip ${cls}" ${clickable}${activeMark} title="${escapeHtml(h.time)} ${escapeHtml(h.name)} ${escapeHtml(h.action)}(${escapeHtml(h.win_rate)}%) · 触发价 ${Number(h.price || 0).toFixed(2)} · ${escapeHtml(h.advice_text || "")}${escapeHtml(evalTip)}">
             <strong>${escapeHtml((h.time || "").slice(0, 5))}</strong> ${namePart}${shortAct}${escapeHtml(h.win_rate)}% <strong>${Number(h.price || 0).toFixed(2)}</strong>
           </span>
         `;
@@ -1687,7 +1718,7 @@
       );
       if (!res.ok) throw new Error("5m高抛低吸扫描失败");
       const data = await res.json();
-      renderAiStatus(data.ai_status, data.gbdt_status);
+      renderAiStatus(data.ai_status, data.gbdt_status, data.live_eval);
       renderT0Scan(data);
     } catch (_) {
     } finally {

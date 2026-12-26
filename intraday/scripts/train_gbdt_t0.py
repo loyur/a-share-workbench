@@ -29,8 +29,10 @@ from app.analytics.gbdt_t0 import (  # noqa: E402
     _sigmoid,
     extract_5m_features_series,
     predict_proba_from_model,
+    resolve_side_calibration,
     score_raw_from_model,
 )
+from app.analytics.training_store import TrainingStore  # noqa: E402
 from app.atomic_io import atomic_write_json  # noqa: E402
 
 DEFAULT_WATCHLIST_PATH = ROOT.parent / "watchlist.md"
@@ -928,6 +930,28 @@ def fit_platt_calibration(
     }
 
 
+def fit_side_platt_calibration(
+    raw_scores: List[float],
+    y_calib: List[int],
+    sides: List[float],
+    min_side_samples: int = 30,
+) -> Dict[str, Any]:
+    """Fit global Platt calibration plus independent buy/sell calibrations when enough samples exist."""
+    global_cal = fit_platt_calibration(raw_scores, y_calib)
+    side_cal: Dict[str, Dict[str, float]] = {}
+    for side_name, pred in (("buy", lambda s: s > 0.0), ("sell", lambda s: s < 0.0)):
+        idx = [i for i, sv in enumerate(sides) if pred(float(sv))]
+        sub_y = [y_calib[i] for i in idx]
+        if len(idx) >= min_side_samples and len(set(sub_y)) >= 2:
+            sub_raw = [raw_scores[i] for i in idx]
+            side_cal[side_name] = fit_platt_calibration(sub_raw, sub_y)
+        else:
+            side_cal[side_name] = dict(global_cal)
+    out: Dict[str, Any] = dict(global_cal)
+    out["side_calibration"] = side_cal
+    return out
+
+
 def _roc_auc_binary(y_true: List[int], y_score: List[float]) -> float:
     n_pos = sum(y_true)
     n_neg = len(y_true) - n_pos
@@ -963,7 +987,12 @@ def _macro_f1_binary(y_true: List[int], y_pred: List[int]) -> float:
     return 0.5 * sum(f1s)
 
 
-def _compute_metrics(y_true: List[int], probs: List[float], pass_thr: float) -> Dict[str, Any]:
+def _compute_metrics(
+    y_true: List[int],
+    probs: List[float],
+    pass_thr: float,
+    pass_flags: Optional[List[bool]] = None,
+) -> Dict[str, Any]:
     n = len(y_true)
     if n == 0:
         return {
@@ -986,7 +1015,10 @@ def _compute_metrics(y_true: List[int], probs: List[float], pass_thr: float) -> 
     top_idx = sorted(range(n), key=lambda i: probs[i], reverse=True)[:k]
     top20_prec = sum(y_true[i] for i in top_idx) / k
 
-    pass_idx = [i for i, p in enumerate(probs) if p >= pass_thr]
+    if pass_flags is not None:
+        pass_idx = [i for i, fl in enumerate(pass_flags) if fl]
+    else:
+        pass_idx = [i for i, p in enumerate(probs) if p >= pass_thr]
     pass_prec = (sum(y_true[i] for i in pass_idx) / len(pass_idx)) if pass_idx else None
 
     return {
@@ -1007,24 +1039,37 @@ def evaluate_gbdt_model(model: Dict[str, Any], val_samples: List[Dict[str, Any]]
     """Evaluate a serialized GBDT model dict using the exact production inference math."""
     y_true: List[int] = []
     probs: List[float] = []
-    by_code: Dict[str, Tuple[List[int], List[float]]] = {}
-    pass_thr = float(model.get("pass_threshold", 0.50))
+    pass_flags: List[bool] = []
+    by_code: Dict[str, Tuple[List[int], List[float], List[bool]]] = {}
+    by_side: Dict[str, Tuple[List[int], List[float], List[bool]]] = {}
+    global_pass_thr = float(model.get("pass_threshold", 0.50))
 
     for s in val_samples:
-        p, _ = predict_proba_from_model(model, s["features"])
+        side_str = "buy" if float(s.get("cand_side", 0.0)) > 0.0 else "sell"
+        cal = resolve_side_calibration(model, side_str)
+        p, _ = predict_proba_from_model(model, s["features"], side=side_str)
+        passed = p >= cal["pass_threshold"]
         yt = int(s["label"])
         y_true.append(yt)
         probs.append(p)
+        pass_flags.append(passed)
+
         code = str(s.get("code", "UNKNOWN"))
-        ct, cp = by_code.setdefault(code, ([], []))
+        ct, cp, cf = by_code.setdefault(code, ([], [], []))
         ct.append(yt)
         cp.append(p)
+        cf.append(passed)
 
-    overall = _compute_metrics(y_true, probs, pass_thr)
+        st, sp, sf = by_side.setdefault(side_str, ([], [], []))
+        st.append(yt)
+        sp.append(p)
+        sf.append(passed)
+
+    overall = _compute_metrics(y_true, probs, global_pass_thr, pass_flags=pass_flags)
     overall["val_count"] = overall["count"]
     per_code: Dict[str, Dict[str, Any]] = {}
-    for code, (ct, cp) in by_code.items():
-        cm = _compute_metrics(ct, cp, pass_thr)
+    for code, (ct, cp, cf) in by_code.items():
+        cm = _compute_metrics(ct, cp, global_pass_thr, pass_flags=cf)
         per_code[code] = {
             "count": cm["count"],
             "auc": cm["auc"],
@@ -1032,6 +1077,24 @@ def evaluate_gbdt_model(model: Dict[str, Any], val_samples: List[Dict[str, Any]]
             "top20_precision": cm["top20_precision"],
         }
     overall["per_code"] = per_code
+
+    per_side: Dict[str, Dict[str, Any]] = {}
+    for side_str in ("buy", "sell"):
+        if side_str not in by_side:
+            continue
+        st, sp, sf = by_side[side_str]
+        s_thr = resolve_side_calibration(model, side_str)["pass_threshold"]
+        sm = _compute_metrics(st, sp, s_thr, pass_flags=sf)
+        per_side[side_str] = {
+            "count": sm["count"],
+            "auc": sm["auc"],
+            "base_rate": sm["base_rate"],
+            "top20_precision": sm["top20_precision"],
+            "pass_precision": sm["pass_precision"],
+            "pass_count": sm["pass_count"],
+            "pass_threshold": s_thr,
+        }
+    overall["per_side"] = per_side
     return overall
 
 
@@ -1135,7 +1198,11 @@ def run_walk_forward_cv(
             "lr": b["lr"],
         }
         cal_raw = [score_raw_from_model(m_tmp, s["features"]) for s in cal_r]
-        cal = fit_platt_calibration(cal_raw, [int(s["label"]) for s in cal_r])
+        cal = fit_side_platt_calibration(
+            cal_raw,
+            [int(s["label"]) for s in cal_r],
+            [float(s.get("cand_side", 0.0)) for s in cal_r],
+        )
         m_tmp.update(cal)
         fm = evaluate_gbdt_model(m_tmp, fold_va)
         fm["fold"] = fi
@@ -1321,7 +1388,8 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         "lr": booster["lr"],
     }
     calib_raw = [score_raw_from_model(temp_model, s["features"]) for s in calib_rows]
-    calib = fit_platt_calibration(calib_raw, y_cal)
+    calib_sides = [float(s.get("cand_side", 0.0)) for s in calib_rows]
+    calib = fit_side_platt_calibration(calib_raw, y_cal, calib_sides)
 
     tot_gain = max(1e-9, sum(booster["feat_gain"]))
     top_idx = sorted(range(len(FEATURE_NAMES)), key=lambda i: booster["feat_gain"][i], reverse=True)[:10]
@@ -1329,14 +1397,20 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         f"{FEATURE_NAMES[i]}({booster['feat_gain'][i] / tot_gain * 100:.1f}%)" for i in top_idx
     )
     print(f"      Top-10 特征增益: {top_str}")
+    sc_buy = calib["side_calibration"]["buy"]
+    sc_sell = calib["side_calibration"]["sell"]
     print(
-        f"      Platt 校准: a={calib['platt_a']:.4f}, b={calib['platt_b']:.4f}, "
+        f"      Platt 校准(全局): a={calib['platt_a']:.4f}, b={calib['platt_b']:.4f}, "
         f"base={calib['base_rate']:.3f}, pass_thr={calib['pass_threshold']:.3f}, strong_thr={calib['strong_threshold']:.3f}"
+    )
+    print(
+        f"      Platt 校准(分边): 低吸(buy) a={sc_buy['platt_a']:.3f}, thr={sc_buy['pass_threshold']:.3f} (base={sc_buy['base_rate']:.3f}) "
+        f"| 高抛(sell) a={sc_sell['platt_a']:.3f}, thr={sc_sell['pass_threshold']:.3f} (base={sc_sell['base_rate']:.3f})"
     )
 
     trained_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     candidate_model: Dict[str, Any] = {
-        "version": 2,
+        "version": 3,
         "model_type": "hist_gbdt_bagged_candidate_filter",
         "trained_at": trained_at,
         "horizon_bars": args.horizon_bars,
@@ -1354,6 +1428,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         "base_rate": calib["base_rate"],
         "pass_threshold": calib["pass_threshold"],
         "strong_threshold": calib["strong_threshold"],
+        "side_calibration": calib["side_calibration"],
         "walk_forward": (
             {
                 "mean_auc": wf_summary["mean_auc"],
@@ -1401,6 +1476,13 @@ def _run_pipeline(args: argparse.Namespace) -> None:
             f"      分标的 {code} (n={stat['count']}): 旧AUC={o_auc_s} -> 新AUC={stat['auc']:.4f}, "
             f"Top20%={stat['top20_precision']*100:.1f}% (Base={stat['base_rate']*100:.1f}%)"
         )
+    for side_str, s_stat in (new_m.get("per_side") or {}).items():
+        label_cn = "低吸(buy)" if side_str == "buy" else "高抛(sell)"
+        sp = f"{s_stat['pass_precision']*100:.1f}%({s_stat['pass_count']})" if s_stat["pass_precision"] is not None else "--(0)"
+        print(
+            f"      分方向 {label_cn} (n={s_stat['count']}): AUC={s_stat['auc']:.4f}, "
+            f"thr={s_stat['pass_threshold']:.3f}, Pass={sp}, Top20%={s_stat['top20_precision']*100:.1f}% (Base={s_stat['base_rate']*100:.1f}%)"
+        )
 
     if args.force_promote:
         promoted, gate_reason = True, "用户指定 --force-promote 强制晋级"
@@ -1420,6 +1502,27 @@ def _run_pipeline(args: argparse.Namespace) -> None:
     else:
         print(f"[ROLLBACK] {gate_reason}，保留原有模型。")
 
+    # Backfill post-hoc absolute-return evaluation on persisted live T+0 signals
+    live_eval_summary: Optional[Dict[str, Any]] = None
+    db_path = data_dir / "laya_experience.db"
+    if db_path.exists():
+        try:
+            store = TrainingStore(db_path=db_path)
+            eval_res = store.evaluate_pending_signals(
+                kline_dir=kline_dir,
+                horizon_bars=args.horizon_bars,
+                atr_mult=args.atr_mult,
+            )
+            live_eval_summary = store.get_live_eval_summary(days=30)
+            hr = f"{live_eval_summary['hit_rate_pct']}%" if live_eval_summary["hit_rate_pct"] is not None else "--"
+            ar = f"{live_eval_summary['avg_ret_pct']:+.3f}%" if live_eval_summary["avg_ret_pct"] is not None else "--"
+            print(
+                f"[LIVE-EVAL] 实盘信号回填: 本次新评 {eval_res['newly_evaluated']} / 待评 {eval_res['checked']} 条 | "
+                f"近30天已评 {live_eval_summary['evaluated']} 条, 绝对收益命中率={hr}, 均值收益={ar}"
+            )
+        except Exception as exc:
+            print(f"[WARN] 实盘信号复盘回填失败: {exc}")
+
     data_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(
         state_path,
@@ -1435,6 +1538,11 @@ def _run_pipeline(args: argparse.Namespace) -> None:
             "new_top20_precision": new_m["top20_precision"],
             "base_rate": new_m["base_rate"],
             "pass_threshold": calib["pass_threshold"],
+            "side_thresholds": {
+                "buy": sc_buy["pass_threshold"],
+                "sell": sc_sell["pass_threshold"],
+            },
+            "live_eval": live_eval_summary,
             "last_bar_time": last_bar_time,
         },
         trailing_newline=False,

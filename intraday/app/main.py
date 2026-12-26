@@ -816,19 +816,20 @@ async def scan_5m_t0_signals(
     alerts = [s for s in [im_sig, *stock_signals] if is_trading and s and s.get("alert_now")]
 
     # Persist all qualified signals for today into SQLite so they never disappear
-    def _sync_t0_db() -> list[dict[str, Any]]:
+    def _sync_t0_db() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if is_trading and alerts:
             for sig in alerts:
                 training_store.record_t0_signal(sig)
-        return training_store.get_today_t0_signals()
+        return training_store.get_today_t0_signals(), training_store.get_live_eval_summary(days=30)
 
-    today_history = await asyncio.to_thread(_sync_t0_db)
+    today_history, live_eval = await asyncio.to_thread(_sync_t0_db)
 
     return {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
         "index_code": safe_idx,
         "ai_status": ai_engine.get_status(),
         "gbdt_status": gbdt_t0_filter.get_status(),
+        "live_eval": live_eval,
         "im": im_sig,
         "focus_stock": focus_stock_sig,
         "watchlist_signals": stock_signals,
