@@ -1181,6 +1181,74 @@ def main():
             for f in floats[:3]
         ]
 
+        # Optional daily-cached shareholder reduction scan (last 45 days; skipped gracefully if no permission)
+        hr_cache_path = CACHE_DIR / "holder_trade" / f"{ts_code}.json"
+        hr_cached = None if args.force else _read_json(hr_cache_path)
+        hr_rows = (
+            hr_cached.get("rows")
+            if isinstance(hr_cached, dict) and hr_cached.get("cached_on") == today_str and isinstance(hr_cached.get("rows"), list)
+            else None
+        )
+        if not isinstance(hr_rows, list):
+            hr_start = (today_dt - datetime.timedelta(days=45)).strftime("%Y%m%d")
+            hr_rows = ts_call_tracked(
+                token,
+                "stk_holdertrade",
+                {"ts_code": ts_code, "start_date": hr_start, "end_date": today_str},
+                quality=quality,
+                label=f"stk_holdertrade:{matched['symbol']}",
+            )
+            _write_json(hr_cache_path, {"cached_on": today_str, "rows": hr_rows})
+        holder_reductions = []
+        for hr in hr_rows:
+            in_de = str(hr.get("in_de") or "").upper()
+            ttype = str(hr.get("trade_type") or "")
+            if in_de == "DE" or "减" in ttype:
+                holder_reductions.append(
+                    {
+                        "ann_date": hr.get("ann_date") or "",
+                        "holder_name": str(hr.get("holder_name") or "")[:24],
+                        "change_ratio_pct": round_or_none(hr.get("change_ratio"), 2),
+                    }
+                )
+        holder_reductions.sort(key=lambda x: x["ann_date"], reverse=True)
+        holder_reductions = holder_reductions[:3]
+
+        # Optional daily-cached earnings forecast scan (last 90 days; skipped gracefully if no permission)
+        fc_cache_path = CACHE_DIR / "forecast" / f"{ts_code}.json"
+        fc_cached = None if args.force else _read_json(fc_cache_path)
+        fc_rows = (
+            fc_cached.get("rows")
+            if isinstance(fc_cached, dict) and fc_cached.get("cached_on") == today_str and isinstance(fc_cached.get("rows"), list)
+            else None
+        )
+        if not isinstance(fc_rows, list):
+            fc_start = (today_dt - datetime.timedelta(days=90)).strftime("%Y%m%d")
+            fc_rows = ts_call_tracked(
+                token,
+                "forecast",
+                {"ts_code": ts_code, "start_date": fc_start, "end_date": today_str},
+                quality=quality,
+                label=f"forecast:{matched['symbol']}",
+            )
+            _write_json(fc_cache_path, {"cached_on": today_str, "rows": fc_rows})
+        latest_forecast = None
+        if fc_rows:
+            fc_rows_sorted = sorted(fc_rows, key=lambda x: str(x.get("ann_date") or ""), reverse=True)
+            f0 = fc_rows_sorted[0]
+            ftype = str(f0.get("type") or "")
+            pmin = round_or_none(f0.get("p_change_min"), 1)
+            pmax = round_or_none(f0.get("p_change_max"), 1)
+            is_neg = any(k in ftype for k in ("预减", "首亏", "续亏", "增亏", "略减")) or (pmax is not None and pmax < 0)
+            latest_forecast = {
+                "ann_date": str(f0.get("ann_date") or ""),
+                "end_date": str(f0.get("end_date") or ""),
+                "type": ftype,
+                "p_change_min": pmin,
+                "p_change_max": pmax,
+                "is_negative": is_neg,
+            }
+
         note = entry["cleaned"]
         note = note.replace(matched["name"], "").replace(matched["symbol"], "").replace(ts_code, "").strip()
 
@@ -1362,6 +1430,8 @@ def main():
             "alert_message": alert_msg,
             "user_note": note,
             "upcoming_floats": upcoming_floats,
+            "holder_reductions": holder_reductions,
+            "latest_forecast": latest_forecast,
         }
 
     if watchlist_entries:

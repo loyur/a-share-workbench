@@ -58,6 +58,13 @@ from common import (
     save_watchlist_entries,
     sync_watchlist_symbol,
 )
+from review_analytics import (
+    INTRADAY_DB_PATH,
+    build_weekly_review,
+    compute_ai_prediction_backtest,
+    compute_portfolio_summary,
+    load_intraday_t0_bridge,
+)
 from watchlist_ai import (
     generate_watchlist_comments,
     get_ai_engine_status,
@@ -1225,6 +1232,9 @@ def create_app(
             data_obj = _enrich_historical_charts(date_iso, data_obj)
 
         note_txt = note_path.read_text(encoding="utf-8") if note_path.exists() else ""
+        portfolio_summary = compute_portfolio_summary((data_obj or {}).get("watchlist") or [])
+        intraday_t0 = load_intraday_t0_bridge(date_iso, db_path=INTRADAY_DB_PATH, days=30)
+        ai_backtest = compute_ai_prediction_backtest(date_iso, DATA_DIR, lookback_days=30)
         return {
             "date_iso": date_iso,
             "has_data": data_obj is not None,
@@ -1232,9 +1242,32 @@ def create_app(
             "has_watchlist_ai": has_watchlist_ai(ana_obj),
             "data": data_obj,
             "analysis": ana_obj,
+            "portfolio_summary": portfolio_summary,
+            "intraday_t0": intraday_t0,
+            "ai_backtest": ai_backtest,
             "note": note_txt,
             "ai_prompt": build_ai_review_prompt(date_iso),
         }
+
+    @app.get("/api/review/weekly")
+    def get_weekly_review(
+        date_iso: str | None = Query(None, description="锚点日期 YYYY-MM-DD，默认最新已存交易日"),
+        use_llm: bool = Query(False, description="是否调用云端/本地 LLM 提炼周度总结"),
+        provider: str | None = Query(None),
+    ):
+        if date_iso:
+            anchor = _validate_date(date_iso)
+        else:
+            files = sorted(DATA_DIR.glob("????-??-??.json")) if DATA_DIR.exists() else []
+            anchor = files[-1].stem if files else datetime.date.today().isoformat()
+        return build_weekly_review(
+            anchor_date_iso=anchor,
+            data_dir=DATA_DIR,
+            notes_dir=NOTES_DIR,
+            intraday_db_path=INTRADAY_DB_PATH,
+            use_llm=use_llm,
+            provider_override=provider,
+        )
 
     def _get_search_day_entries(dp: Path, d_iso: str) -> list[tuple[str, dict[str, Any]]]:
         ana_p = DATA_DIR / f"{d_iso}_analysis.json"

@@ -445,6 +445,12 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 float_warn = f'<div class="float-warn">解禁提醒：{esc(f0.get("float_date"))} 预计解禁占总股本 {fmt_num(f0.get("float_ratio_pct"))}%（{esc(f0.get("share_type"))}）</div>'
             else:
                 float_warn = '<div class="float-ok">排雷扫描：未来 60 天无限售股解禁计划</div>'
+            if w.get("holder_reductions"):
+                hr0 = w["holder_reductions"][0]
+                float_warn += f'<div class="float-warn">减持提醒：{esc(hr0.get("ann_date"))} {esc(hr0.get("holder_name"))} 减持 {fmt_num(hr0.get("change_ratio_pct"))}%</div>'
+            fc = w.get("latest_forecast")
+            if isinstance(fc, dict) and fc.get("is_negative"):
+                float_warn += f'<div class="float-warn">业绩预告：{esc(fc.get("ann_date"))} {esc(fc.get("type"))} ({fc.get("p_change_min")}%~{fc.get("p_change_max")}%)</div>'
 
             def _fmt_flow_html(wan: Any) -> str:
                 if wan is None:
@@ -466,8 +472,6 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 bv = w.get("bias_vwap20_pct")
                 bv_html = f' <span class="{pct_cls(bv)}">({fmt_pct(bv)})</span>' if bv is not None else ""
                 extra_m.append(f'<span>20日均成本 <strong>{fmt_num(w.get("vwap_20d"))}</strong>{bv_html}</span>')
-            if w.get("alpha_vs_median_pct") is not None:
-                extra_m.append(f'<span>超额 <strong class="{pct_cls(w.get("alpha_vs_median_pct"))}">{fmt_pct(w.get("alpha_vs_median_pct"))}</strong></span>')
             if w.get("ma_alignment"):
                 extra_m.append(f'<span>均线 <strong>{esc(w.get("ma_alignment"))}</strong></span>')
             if w.get("lhb"):

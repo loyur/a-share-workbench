@@ -27,6 +27,7 @@
       <div class="topbar-actions">
         <button id="btnRunFullAi" class="btn btn-primary" title="使用已配置的云端 LLM 一键生成完整复盘（含自选股点评）">✨ 一键 AI 复盘</button>
         <button id="btnOpenTasks" class="btn btn-ghost">⚡ 补齐 / 拉数</button>
+        <button id="btnOpenWeekly" class="btn btn-ghost" title="汇总本周市场、持仓绝对收益、盘中T+0与日记">📅 周复盘</button>
         <button id="btnCopyPrompt" class="btn btn-ghost" title="复制当前日期 AI 复盘提示词">复制提示词</button>
         <button id="btnOpenWatchlist" class="btn btn-ghost">自选股管理</button>
         <button id="btnToggleNote" class="btn btn-ghost">复盘日记</button>
@@ -191,6 +192,7 @@
                 <button id="btnEditWlInline" class="mini-btn">编辑自选股</button>
               </div>
             </div>
+            <div id="portfolioSummaryBar" class="portfolio-summary-bar hidden"></div>
             <div id="watchlistContainer"></div>
           </section>
 
@@ -201,7 +203,11 @@
               <span class="tag-pill">胜率闭环 · 盘前日历</span>
             </div>
             <div id="prevReviewBox"></div>
-            <div class="sub-title">近 5 个交易日潜力股推荐回测</div>
+            <div class="sub-title">盘中 T+0 实盘绝对收益联动（当日 &amp; 近 30 日）</div>
+            <div id="intradayT0ReviewBox"></div>
+            <div class="sub-title" style="margin-top:14px;">AI 预判与潜力股固定周期绝对收益回测（T+1 / T+3 / T+5）</div>
+            <div id="aiBacktestBox"></div>
+            <div class="sub-title" style="margin-top:14px;">近 5 个交易日潜力股推荐回测</div>
             <div id="backtestContainer"></div>
             <div class="sub-title" style="margin-top:14px;">下一交易日重点关注与事件前瞻</div>
             <div id="eventsContainer"></div>
@@ -392,6 +398,28 @@
       </div>
       <div class="modal-body">
         <div id="searchResultsList" class="search-results"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Weekly Review -->
+  <div id="modalWeekly" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <h3 id="weeklyModalTitle">周度复盘总结</h3>
+        <button class="mini-btn modal-close" data-close="modalWeekly">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="weeklySummaryBody" class="weekly-summary-body">加载中...</div>
+        <pre id="weeklyMarkdownPre" class="weekly-md-pre hidden"></pre>
+      </div>
+      <div class="modal-foot">
+        <span id="weeklyEngineLabel" class="tag-pill">纯数据汇总</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnRunWeeklyAi" class="btn btn-primary btn-sm">✨ AI 提炼周报</button>
+          <button id="btnCopyWeeklyMd" class="btn btn-ghost btn-sm">复制 Markdown</button>
+          <button id="btnExportWeeklyMd" class="btn btn-ghost btn-sm">导出 .md</button>
+        </div>
       </div>
     </div>
   </div>

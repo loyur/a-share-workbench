@@ -442,6 +442,27 @@
       const txt = Math.abs(n) >= 10000 ? `${(n / 10000).toFixed(2)}亿` : `${n.toFixed(1)}万`;
       return `<b class="${cls}">${n >= 0 ? "+" : "-"}${txt.replace("-", "")}</b>`;
     };
+    const pBar = $("portfolioSummaryBar");
+    const ps = report.portfolio_summary || null;
+    if (pBar) {
+      if (ps && ps.stock_count > 0) {
+        const items = [
+          `<span class="p-stat">标的数 <strong>${ps.stock_count}</strong></span>`,
+          ps.has_positions ? `<span class="p-stat">总仓位 <strong>${fmtNum(ps.total_position_pct, 1)}%</strong></span>` : "",
+          ps.weighted_day_pct != null ? `<span class="p-stat">组合当日 <strong class="${pctCls(ps.weighted_day_pct)}">${fmtPct(ps.weighted_day_pct)}</strong></span>` : "",
+          ps.weighted_pnl_pct != null ? `<span class="p-stat">累计绝对盈亏 <strong class="${pctCls(ps.weighted_pnl_pct)}">${fmtPct(ps.weighted_pnl_pct)}</strong></span>` : "",
+          (ps.profit_count || ps.loss_count) ? `<span class="p-stat">盈/亏 <strong>${ps.profit_count} / ${ps.loss_count}</strong></span>` : "",
+          (ps.alert_tp_count || ps.alert_sl_count) ? `<span class="p-stat">预警 <strong>止盈${ps.alert_tp_count} / 止损${ps.alert_sl_count}</strong></span>` : "",
+          ps.risk_count > 0 ? `<span class="p-stat p-warn">排雷提示 ${ps.risk_count} 只</span>` : "",
+          ps.concentration_warning ? `<span class="p-stat p-warn">${esc(ps.concentration_warning)}</span>` : "",
+        ].filter(Boolean).join("");
+        pBar.innerHTML = items;
+        pBar.classList.remove("hidden");
+      } else {
+        pBar.classList.add("hidden");
+      }
+    }
+
     $("watchlistContainer").innerHTML = wl.length
       ? `<div class="stock-grid">${wl.map((w) => {
           if (!w.matched) return `<div class="callout">未匹配：${esc(w.input)}</div>`;
@@ -457,14 +478,21 @@
             mf5dHtml ? `<span>5日主力 ${mf5dHtml}</span>` : "",
             w.pos_20d_pct != null ? `<span>20日分位 <b>${fmtNum(w.pos_20d_pct, 1)}%</b></span>` : "",
             w.vwap_20d != null ? `<span>20日均成本 <b>${fmtNum(w.vwap_20d)}</b>${w.bias_vwap20_pct != null ? ` <span class="${pctCls(w.bias_vwap20_pct)}">(${fmtPct(w.bias_vwap20_pct)})</span>` : ""}</span>` : "",
-            w.alpha_vs_median_pct != null ? `<span>超额 <b class="${pctCls(w.alpha_vs_median_pct)}">${fmtPct(w.alpha_vs_median_pct)}</b></span>` : "",
             w.ma_alignment ? `<span>均线 <b>${esc(w.ma_alignment)}</b></span>` : "",
             w.lhb ? `<span class="up-text"><b>龙虎榜</b></span>` : "",
           ].filter(Boolean).join("");
           const alertBox = w.alert_message ? `<div class="${w.alert_status.includes("stop_loss") ? "float-warn" : "alert-tp"}">预警：${esc(w.alert_message)}</div>` : "";
-          const floatBox = (w.upcoming_floats || []).length
+          let floatBox = (w.upcoming_floats || []).length
             ? `<div class="float-warn">解禁提醒：${esc(w.upcoming_floats[0].float_date)} 占比 ${fmtNum(w.upcoming_floats[0].float_ratio_pct)}%</div>`
             : `<div class="float-ok">排雷扫描：未来 60 天无限售股解禁</div>`;
+          if ((w.holder_reductions || []).length) {
+            const hr0 = w.holder_reductions[0];
+            floatBox += `<div class="float-warn">减持提醒：${esc(hr0.ann_date)} ${esc(hr0.holder_name)} 减持 ${fmtNum(hr0.change_ratio_pct)}%</div>`;
+          }
+          if (w.latest_forecast && w.latest_forecast.is_negative) {
+            const fc = w.latest_forecast;
+            floatBox += `<div class="float-warn">业绩预告：${esc(fc.ann_date)} ${esc(fc.type)} (${fc.p_change_min ?? "--"}%~${fc.p_change_max ?? "--"}%)</div>`;
+          }
           const levelsBox = (wc.support_level != null || wc.resistance_level != null)
             ? `<div class="wl-levels"><span>参考支撑：<b>${wc.support_level != null ? fmtNum(wc.support_level) : "-"}</b></span><span>参考压力：<b>${wc.resistance_level != null ? fmtNum(wc.resistance_level) : "-"}</b></span></div>`
             : "";
@@ -512,6 +540,47 @@
 
     // Section 7
     $("prevReviewBox").innerHTML = ana.prev_prediction_review ? `<div class="note-box"><strong>前日预判复盘：</strong>${esc(ana.prev_prediction_review)}</div>` : "";
+
+    const t0 = report.intraday_t0 || null;
+    const t0Box = $("intradayT0ReviewBox");
+    if (t0Box) {
+      if (t0 && t0.available) {
+        const s30 = t0.summary_30d || {};
+        const ds = t0.day_summary || {};
+        const bs = (s30.by_side || {});
+        const hr30 = s30.hit_rate_pct != null ? `${s30.hit_rate_pct}%` : "--";
+        const ar30 = s30.avg_ret_pct != null ? `${s30.avg_ret_pct >= 0 ? "+" : ""}${s30.avg_ret_pct}%` : "--";
+        const arDay = ds.avg_ret_pct != null ? `${ds.avg_ret_pct >= 0 ? "+" : ""}${ds.avg_ret_pct}%` : "--";
+        t0Box.innerHTML = `<div class="t0-review-grid">
+          <div class="mini-kpi-card"><div class="kpi-label">当日 T+0 信号</div><div class="kpi-val">${ds.total_signals || 0} 笔</div><div class="muted-xs">已评 ${ds.evaluated || 0} / 命中 ${ds.hits || 0} / 均收益 ${arDay}</div></div>
+          <div class="mini-kpi-card"><div class="kpi-label">近 30 日绝对收益命中率</div><div class="kpi-val">${hr30}</div><div class="muted-xs">已评 ${s30.evaluated || 0} 笔（命中 ${s30.hits || 0} / 反向 ${s30.misses || 0}）</div></div>
+          <div class="mini-kpi-card"><div class="kpi-label">近 30 日均值绝对收益</div><div class="kpi-val ${pctCls(s30.avg_ret_pct)}">${ar30}</div><div class="muted-xs">低吸 ${bs.buy?.hit_rate_pct ?? "--"}% (${bs.buy?.evaluated || 0})｜高抛 ${bs.sell?.hit_rate_pct ?? "--"}% (${bs.sell?.evaluated || 0})</div></div>
+        </div>`;
+      } else {
+        t0Box.innerHTML = `<div class="muted-xs">暂未检测到盘中 T+0 信号记录库。</div>`;
+      }
+    }
+
+    const abt = report.ai_backtest || null;
+    const abtBox = $("aiBacktestBox");
+    if (abtBox) {
+      const wlBt = (abt && abt.watchlist_ai) || {};
+      const pkBt = (abt && abt.potential_picks) || {};
+      const fmtRow = (label, r, extra) => {
+        if (!r || !r.count) return `<tr><td>${label}</td><td>0</td><td>--</td><td>--</td><td>${extra}</td></tr>`;
+        return `<tr><td>${label}</td><td>${r.count}</td><td>${fmtNum(r.win_rate_pct, 1)}%</td><td class="${pctCls(r.avg_ret_pct)}"><b>${fmtPct(r.avg_ret_pct)}</b></td><td>${extra}</td></tr>`;
+      };
+      const wlRows = [
+        fmtRow("自选 AI · T+1", wlBt.t1, wlBt.t1?.bull_call_count ? `看涨(≥50%) ${wlBt.t1.bull_win_rate_pct ?? "--"}% (${wlBt.t1.bull_call_count})` : "-"),
+        fmtRow("自选 AI · T+3", wlBt.t3, wlBt.t3?.bull_call_count ? `看涨(≥50%) ${wlBt.t3.bull_win_rate_pct ?? "--"}% (${wlBt.t3.bull_call_count})` : "-"),
+        fmtRow("自选 AI · T+5", wlBt.t5, wlBt.support_checks ? `3日支撑守住率 ${wlBt.support_hold_rate_pct}% (${wlBt.support_checks})` : "-"),
+        fmtRow("潜力精选 · T+1", pkBt.t1, pkBt.t1?.profit_loss_ratio != null ? `盈亏比 ${pkBt.t1.profit_loss_ratio}` : "-"),
+        fmtRow("潜力精选 · T+3", pkBt.t3, pkBt.t3?.profit_loss_ratio != null ? `盈亏比 ${pkBt.t3.profit_loss_ratio}` : "-"),
+        fmtRow("潜力精选 · T+5", pkBt.t5, pkBt.t5?.profit_loss_ratio != null ? `盈亏比 ${pkBt.t5.profit_loss_ratio}` : "-"),
+      ].join("");
+      abtBox.innerHTML = `<div class="table-wrap"><table><thead><tr><th>维度 / 周期</th><th>样本数</th><th>胜率</th><th>均值绝对收益</th><th>校准明细</th></tr></thead><tbody>${wlRows}</tbody></table></div>`;
+    }
+
     const bt = data.picks_backtest || [];
     $("backtestContainer").innerHTML = bt.length
       ? `<div class="table-wrap"><table><thead><tr><th>推荐日期</th><th>平均收益</th><th>胜率</th><th>个股明细</th></tr></thead><tbody>${bt.map((b) => `<tr><td>${esc(b.pick_date)}</td><td class="${pctCls(b.avg_return_pct)}"><b>${fmtPct(b.avg_return_pct)}</b></td><td>${fmtNum(b.win_rate_pct, 1)}%</td><td>${(b.stocks || []).map((s) => `${esc(s.name)}(${fmtPct(s.return_pct)})`).join("、")}</td></tr>`).join("")}</tbody></table></div>`
@@ -1156,11 +1225,69 @@
     $("btnCloseNote").onclick = () => $("noteDrawer").classList.add("hidden");
     $("btnSaveNote").onclick = saveCurrentNote;
     $("btnInsertTpl").onclick = () => {
-      const tpl = `## 今日盘面得失\n- 主线判断：\n- 情绪节点：\n\n## 自选与持仓操作\n- \n\n## 明日应对预案\n- `;
+      const rep = state.currentReport || {};
+      const ps = rep.portfolio_summary || {};
+      const t0 = rep.intraday_t0 || {};
+      const t0List = (t0.day_signals || []).slice(0, 6);
+      const t0Lines = t0List.length
+        ? t0List.map((s) => {
+            const retTxt = s.realized_ret_pct != null ? ` | 30m ${Number(s.realized_ret_pct) >= 0 ? "+" : ""}${Number(s.realized_ret_pct).toFixed(2)}%` : "";
+            return `- ${s.bar_time || s.time} ${s.name}(${s.code}) ${s.action}${retTxt}`;
+          }).join("\n")
+        : "- 当日无触发记录";
+      const portLine = ps.stock_count
+        ? `- 组合当日 ${ps.weighted_day_pct != null ? fmtPct(ps.weighted_day_pct) : "--"}｜累计绝对盈亏 ${ps.weighted_pnl_pct != null ? fmtPct(ps.weighted_pnl_pct) : "--"}｜止盈/止损预警 ${ps.alert_tp_count || 0}/${ps.alert_sl_count || 0}`
+        : "- ";
+      const tpl = `## 今日盘面得失\n- 主线判断：\n- 情绪节点：\n\n## 自选与持仓绝对收益\n${portLine}\n- \n\n## 盘中 T+0 信号复盘\n${t0Lines}\n\n## 明日应对预案\n- `;
       $("noteEditor").value = ($("noteEditor").value ? $("noteEditor").value + "\n\n" : "") + tpl;
       state.noteDirty = true;
       $("noteStatus").textContent = "未保存";
     };
+    const _openWeekly = async (useLlm = false) => {
+      $("modalWeekly").classList.remove("hidden");
+      $("weeklySummaryBody").innerHTML = useLlm ? "正在调用 AI 提炼本周复盘总结..." : "正在汇总本周复盘数据...";
+      $("weeklyMarkdownPre").classList.add("hidden");
+      try {
+        const dParam = state.currentDate ? `&date_iso=${encodeURIComponent(state.currentDate)}` : "";
+        const res = await apiFetch(`/api/review/weekly?use_llm=${useLlm ? "true" : "false"}${dParam}`);
+        const w = await res.json();
+        if (!res.ok) throw new Error(w.detail || "周复盘生成失败");
+        state.weeklyMarkdown = w.markdown || "";
+        $("weeklyModalTitle").textContent = `周度复盘总结（${w.week_start} ~ ${w.week_end}）`;
+        $("weeklyEngineLabel").textContent = w.ai_engine ? `AI: ${w.ai_engine}` : "纯数据汇总";
+        const aiBlock = w.ai_summary ? `<div class="note-box"><strong>AI 周度总结：</strong>${esc(w.ai_summary)}</div>` : "";
+        $("weeklySummaryBody").innerHTML = `${aiBlock}<div class="callout">${esc(w.rule_summary || "")}</div>`;
+        $("weeklyMarkdownPre").textContent = state.weeklyMarkdown;
+        $("weeklyMarkdownPre").classList.remove("hidden");
+      } catch (err) {
+        $("weeklySummaryBody").innerHTML = `<div class="float-warn">加载失败：${esc(err.message)}</div>`;
+      }
+    };
+    if ($("btnOpenWeekly")) $("btnOpenWeekly").onclick = () => _openWeekly(false);
+    if ($("btnRunWeeklyAi")) $("btnRunWeeklyAi").onclick = () => _openWeekly(true);
+    if ($("btnCopyWeeklyMd")) {
+      $("btnCopyWeeklyMd").onclick = async () => {
+        if (!state.weeklyMarkdown) return;
+        try {
+          await navigator.clipboard.writeText(state.weeklyMarkdown);
+          toast("已复制周度复盘 Markdown");
+        } catch (_) {
+          toast("复制失败，请手动选中复制");
+        }
+      };
+    }
+    if ($("btnExportWeeklyMd")) {
+      $("btnExportWeeklyMd").onclick = () => {
+        if (!state.weeklyMarkdown) return;
+        const blob = new Blob([state.weeklyMarkdown], { type: "text/markdown;charset=utf-8;" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = `周复盘_${state.currentDate || "latest"}.md`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+        toast("已导出周度复盘 Markdown");
+      };
+    }
     $("noteEditor").oninput = () => {
       state.noteDirty = true;
       $("noteStatus").textContent = "未保存 (Ctrl+S)";

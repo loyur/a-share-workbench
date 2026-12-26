@@ -503,11 +503,7 @@ def _calc_rule_trend_prob(
     ma20 = _to_float_or_none(stock.get("ma20"))
     ma_align = str(stock.get("ma_alignment") or "")
     pos_20d = _to_float_or_none(stock.get("pos_20d_pct"))
-    alpha = _to_float_or_none(stock.get("alpha_vs_median_pct"))
-    if alpha is None:
-        med = _to_float_or_none((market_ctx.get("market_breadth") or {}).get("median_pct_chg"))
-        if med is not None:
-            alpha = round(pct_chg - med, 2)
+    pct_5d = _to_float_or_none(stock.get("pct_5d"))
     mf_wan = _to_float_or_none(stock.get("main_net_flow_wan"))
     mf_5d = _to_float_or_none(stock.get("main_net_flow_5d_wan"))
     bias_ma5 = _to_float_or_none(stock.get("bias_ma5_pct"))
@@ -536,8 +532,9 @@ def _calc_rule_trend_prob(
     elif pct_chg <= -1.5:
         score -= 0.6
 
-    if alpha is not None:
-        score += 0.8 if alpha >= 1.5 else (-0.8 if alpha <= -1.5 else 0.0)
+    # Absolute 5-day momentum (no relative index/market-median comparison)
+    if pct_5d is not None:
+        score += 0.8 if pct_5d >= 4.0 else (-0.8 if pct_5d <= -4.0 else 0.0)
     if mf_wan is not None:
         score += 0.8 if mf_wan > 200 else (-0.8 if mf_wan < -200 else 0.0)
     if mf_5d is not None:
@@ -601,12 +598,6 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         if h20 is not None and l20 is not None and h20 > l20:
             pos_20d = round((close - l20) / (h20 - l20) * 100.0, 1)
 
-    alpha = _to_float_or_none(stock.get("alpha_vs_median_pct"))
-    if alpha is None:
-        med = _to_float_or_none((market_ctx.get("market_breadth") or {}).get("median_pct_chg"))
-        if med is not None:
-            alpha = round(pct_chg - med, 2)
-
     bias_ma5 = _to_float_or_none(stock.get("bias_ma5_pct"))
     if bias_ma5 is None and close is not None and ma5 and ma5 > 0:
         bias_ma5 = round((close / ma5 - 1.0) * 100.0, 2)
@@ -617,7 +608,7 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
     lhb = stock.get("lhb")
     support, resistance = _pick_support_resistance(stock)
 
-    # 客观技术状态标签
+    # 客观技术状态标签（聚焦绝对涨跌与自身均线结构）
     tag_parts = []
     if pct_chg >= 9.5:
         tag_parts.append("涨停领涨")
@@ -625,17 +616,17 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         tag_parts.append("放量走强" if (vol_ratio and vol_ratio >= 1.3) else "强势上攻")
     elif pct_chg <= -5.0:
         tag_parts.append("大幅回撤")
-    elif alpha is not None and alpha >= 1.5:
-        tag_parts.append("强于大盘")
-    elif alpha is not None and alpha <= -1.5:
-        tag_parts.append("弱于大盘")
+    elif pct_chg >= 1.0:
+        tag_parts.append("震荡上行")
+    elif pct_chg <= -1.0:
+        tag_parts.append("回调承压")
     else:
         tag_parts.append("窄幅整理")
     if ma_align:
         tag_parts.append(ma_align)
     status_tag = " · ".join(tag_parts[:2])
 
-    # 整合技术分析（量价、均线、分位、乖离与主力资金）
+    # 整合技术分析（量价、均线、分位、乖离与主力资金；只考核绝对收益）
     tech_bits = [f"今日收报 {close:.2f} 元（{pct_chg:+.2f}%）" if close is not None else f"今日涨跌 {pct_chg:+.2f}%"]
     if pct_5d is not None or mtd_pct is not None:
         perf = []
@@ -659,8 +650,9 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         bias_vwap = _to_float_or_none(stock.get("bias_vwap20_pct"))
         bv_txt = f"（乖离 {bias_vwap:+.2f}%）" if bias_vwap is not None else ""
         tech_bits.append(f"20日成交量加权均成本 {vwap_20d:.2f} 元{bv_txt}")
-    if alpha is not None:
-        tech_bits.append(f"跑赢全A中位数 {alpha:+.2f}%" if alpha >= 0 else f"跑输全A中位数 {alpha:+.2f}%")
+    pnl_pct = _to_float_or_none(stock.get("pnl_pct"))
+    if pnl_pct is not None:
+        tech_bits.append(f"当前持仓绝对盈亏 {pnl_pct:+.2f}%")
     if mf_wan is not None:
         dir_txt = "净流入" if mf_wan >= 0 else "净流出"
         ratio_txt = f"（占成交 {mf_ratio:+.2f}%）" if mf_ratio is not None else ""
@@ -715,7 +707,7 @@ def _build_watchlist_prompts(date_iso: str, stocks: list[dict[str, Any]], market
     system_prompt = (
         "你是一位严谨、客观的 A 股量化技术分析研究员。请全程使用简体中文输出严格合法的 JSON。\n"
         "铁律：\n"
-        "1. 只能基于提供的精确行情、均线、量比、换手率、20日分位、20日成交量加权均成本（vwap_20d）、乖离率、主力资金流与大盘背景做客观技术分析，严禁编造任何未提供的数字或未证实的公告新闻。\n"
+        "1. 只能基于提供的精确行情、均线、量比、换手率、20日分位、20日成交量加权均成本（vwap_20d）、乖离率、主力资金流与自身绝对涨跌/持仓盈亏做客观技术分析，不要对比大盘指数或全A中位数，严禁编造任何未提供的数字或未证实的公告新闻。\n"
         "2. 必须为传入的每一只自选股生成一条完整记录，不可遗漏。\n"
         "3. 严禁输出任何买卖操作指令（如建议买入/卖出/减仓/低吸/止损）或风险提示语，只做客观技术面拆解与未来 3-5 个交易日走势概率推演。\n"
         "4. `support_level` 和 `resistance_level` 必须输出数字（float，单位元）。\n"
