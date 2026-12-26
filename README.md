@@ -24,11 +24,10 @@ a-share-workbench/
 ├── config.example.json      # 密钥配置模板（复制为 config.json 后填写）
 ├── watchlist.example.md     # 自选股模板（复制为 watchlist.md 后填写）
 ├── requirements.txt         # 桌面壳与盘后复盘依赖
-└── intraday/                # 盘中实时盯盘与本地 Laya RL 训练引擎
+└── intraday/                # 盘中实时盯盘与 GBDT 5m T+0 过滤引擎
     ├── app/providers/       # 同花顺扶摇官方 API（fuyao.py）+ 腾讯财经高速通道（backup.py）+ K线/快讯
-    ├── app/analytics/       # 多空评分、5分钟 T+0、微观盘口、Laya T+0 推理适配与当日信号持久化
-    ├── scripts/             # Laya T+0 本地推理服务（8790）、train_laya_t0 微调脚本、Colab 数据打包脚本
-    ├── notebooks/           # Google Colab GPU 一键微调笔记本
+    ├── app/analytics/       # 多空评分、5分钟 T+0、微观盘口、纯 Python GBDT 候选过滤与信号持久化
+    ├── scripts/             # GBDT 5m T+0 训练与门禁晋级脚本（train_gbdt_t0.py）
     ├── static/              # 零构建盘中看板前端
     └── tests/               # 离线单元测试（Mock / 夹具，不依赖外网与 GPU）
 ```
@@ -46,7 +45,7 @@ a-share-workbench/
    - **连板梯队 & 盘中实时异动卡片**：实时跟踪连板高度、涨停封板率与盘中资金异动。
    - **左右独立双分时 + 成交量副图**：标准 A 股 241 分钟全天时间轴与昨收对称轴，支持联动十字准星。
    - **五大宽基 ETF 监测 & 盘口微观分析（`microstructure.py`）**：实时估算宽基 ETF 净申购与主力隐藏买卖盘。
-   - **本地 Laya T+0 (RTX 3060) 推理与增量微调**：本地 `127.0.0.1:8790` 仅加载分时图 5 分钟高抛低吸专用模型（`models/laya_t0`），支持 `scripts/train_laya_t0.py` 增量微调门禁晋级与当日 >90% 信号持久化（`data/laya_experience.db` 的 `t0_daily_signals` 表）。
+   - **GBDT 5m T+0 候选过滤（零 GPU / 零额外依赖）**：内置纯 Python 标准库 Histogram GBDT 过滤器（`models/gbdt_t0.json`），支持 `scripts/train_gbdt_t0.py` 定时重训、Platt 校准与门禁晋级热重载，并将当日触发信号持久化至 `data/laya_experience.db`（`t0_daily_signals` 表）。
 
 3. **盘后深度复盘（根目录）**
    - **20 日情绪周期曲线 + 10 日题材轮动热力图 + 全 A 中位数**：完整复盘市场赚钱效应与主线切换。

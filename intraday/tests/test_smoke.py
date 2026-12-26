@@ -150,10 +150,10 @@ class SmokeTests(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_train_scripts_cli_args_colab_compatible(self) -> None:
-        from scripts.train_laya_t0 import parse_args as parse_t0_args
+    def test_train_scripts_cli_args_compatible(self) -> None:
+        from scripts.train_gbdt_t0 import parse_args as parse_gbdt_args
 
-        a2 = parse_t0_args(
+        a2 = parse_gbdt_args(
             [
                 "--data-dir",
                 "/tmp/d",
@@ -161,13 +161,13 @@ class SmokeTests(unittest.TestCase):
                 "/tmp/m",
                 "--skip-sync",
                 "--no-reload",
-                "--epochs",
-                "5",
+                "--n-trees",
+                "40",
             ]
         )
         self.assertTrue(a2.skip_sync)
         self.assertTrue(a2.no_reload)
-        self.assertEqual(a2.epochs, 5)
+        self.assertEqual(a2.n_trees, 40)
 
     def test_microstructure_empty_graceful(self) -> None:
         res = analyze_intraday_microstructure([], [], pre_close=15.0)
@@ -404,56 +404,46 @@ class SmokeTests(unittest.TestCase):
         self.assertNotIn("allow_origins", cors_mw[0].kwargs)
         self.assertIn("allow_origin_regex", cors_mw[0].kwargs)
 
-        with mock.patch("app.main.ai_engine.probe", new=mock.AsyncMock(return_value=None)) as mock_ai_probe, \
-             mock.patch("app.main.laya_client.probe", new=mock.AsyncMock(return_value=None)) as mock_laya_probe:
+        with mock.patch("app.main.ai_engine.probe", new=mock.AsyncMock(return_value=None)) as mock_ai_probe:
             with TestClient(app):
                 mock_ai_probe.assert_awaited_once()
-                mock_laya_probe.assert_awaited_once()
 
     def test_intraday_page_blocks_cross_site_embed_and_hides_token(self) -> None:
-        """盘中首页无需令牌且会唤醒 Laya：必须拦截外部网页的图片/iframe 触发，且不得跨域可读"""
-        import asyncio
-        from unittest import mock
+        """盘中首页无需令牌：必须拦截外部网页的图片/iframe 触发，且不得跨域可读"""
         from fastapi.testclient import TestClient
-
-        async def _online() -> bool:
-            return True
 
         client = TestClient(app)
         token = app.state.api_token
-        with mock.patch("app.main.laya_client.ensure_online", side_effect=_online), \
-             mock.patch("app.main.laya_client.spawn_if_needed") as mock_spawn:
-            # 外部网页 <img src="http://127.0.0.1:8787/"> 不带 Origin，靠 Sec-Fetch-* 拦截
-            for headers in (
-                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"},
-                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"},
-                {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "image"},
-            ):
-                res = client.get("/", headers=headers)
-                self.assertEqual(res.status_code, 403, headers)
-            mock_spawn.assert_not_called()
+        # 外部网页 <img src="http://127.0.0.1:8787/"> 不带 Origin，靠 Sec-Fetch-* 拦截
+        for headers in (
+            {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "image"},
+            {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"},
+            {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "image"},
+        ):
+            res = client.get("/", headers=headers)
+            self.assertEqual(res.status_code, 403, headers)
 
-            # 正常打开 / 外壳同站 iframe 嵌入（含大写 Referer）：放行，且页面不输出 CORS 头（令牌不可被跨域读走）
-            for headers in (
-                {},
-                {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "iframe"},
-                {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe", "Referer": "HTTP://LOCALHOST:8765/"},
-                {"Origin": "http://localhost:3000"},
-            ):
-                res = client.get("/", headers=headers)
-                self.assertEqual(res.status_code, 200, headers)
-                self.assertIsNone(res.headers.get("access-control-allow-origin"), headers)
+        # 正常打开 / 外壳同站 iframe 嵌入（含大写 Referer）：放行，且页面不输出 CORS 头（令牌不可被跨域读走）
+        for headers in (
+            {},
+            {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Dest": "iframe"},
+            {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe", "Referer": "HTTP://LOCALHOST:8765/"},
+            {"Origin": "http://localhost:3000"},
+        ):
+            res = client.get("/", headers=headers)
+            self.assertEqual(res.status_code, 200, headers)
+            self.assertIsNone(res.headers.get("access-control-allow-origin"), headers)
 
-            # /api/* 仍允许本地 Origin 跨域携带令牌访问
-            res_api = client.get(
-                "/api/channels/status",
-                headers={"Origin": "http://localhost:3000", "X-Local-Token": token},
-            )
-            self.assertEqual(res_api.status_code, 200)
-            self.assertEqual(res_api.headers.get("access-control-allow-origin"), "http://localhost:3000")
-            # 含非 ASCII 字符的令牌返回 403 而不是 500（/api/channels/status 本身免令牌，需换需鉴权的接口）
-            res_bad = client.get("/api/ai/status", headers={"X-Local-Token": b"caf\xe9"})
-            self.assertEqual(res_bad.status_code, 403)
+        # /api/* 仍允许本地 Origin 跨域携带令牌访问
+        res_api = client.get(
+            "/api/channels/status",
+            headers={"Origin": "http://localhost:3000", "X-Local-Token": token},
+        )
+        self.assertEqual(res_api.status_code, 200)
+        self.assertEqual(res_api.headers.get("access-control-allow-origin"), "http://localhost:3000")
+        # 含非 ASCII 字符的令牌返回 403 而不是 500（/api/channels/status 本身免令牌，需换需鉴权的接口）
+        res_bad = client.get("/api/ai/status", headers={"X-Local-Token": b"caf\xe9"})
+        self.assertEqual(res_bad.status_code, 403)
 
     def test_fuyao_limit_stats_shared_and_nonempty_timeout_error(self) -> None:
         import asyncio
@@ -663,8 +653,7 @@ class SmokeTests(unittest.TestCase):
         from unittest import mock
         from fastapi.testclient import TestClient
 
-        with mock.patch("app.main.ai_engine.probe", new=mock.AsyncMock(return_value=None)), \
-             mock.patch("app.main.laya_client.probe", new=mock.AsyncMock(return_value=None)):
+        with mock.patch("app.main.ai_engine.probe", new=mock.AsyncMock(return_value=None)):
             with TestClient(app) as client:
                 self.assertEqual(client.get("/api/channels/status").status_code, 200)
                 self.assertEqual(client.get("/api/ai/status").status_code, 403)
@@ -757,8 +746,8 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(v1["val"], "cached")
         self.assertEqual(v2["val"], "cached")
 
-    def test_news_endpoint_never_calls_laya_and_learning_routes_removed(self) -> None:
-        """新闻接口不再调用 Laya 打分，且 /api/learning/* 路由已全部移除。"""
+    def test_news_endpoint_and_learning_routes_removed(self) -> None:
+        """新闻接口不再包含 Laya 字段，且 /api/learning/* 路由已全部移除。"""
         from unittest import mock
         from fastapi.testclient import TestClient
 
@@ -778,19 +767,17 @@ class SmokeTests(unittest.TestCase):
         client = TestClient(app)
         headers = {"X-Local-Token": app.state.api_token}
         with mock.patch("app.main.news_provider.fetch_latest", new=mock.AsyncMock(return_value=sample_news)), \
-             mock.patch("app.main.laya_client.ensure_online", new=mock.AsyncMock(return_value=True)), \
-             mock.patch("app.main.laya_client.decide", new=mock.AsyncMock(side_effect=AssertionError("news must not call laya"))) as mock_decide, \
              mock.patch("app.main.ai_engine.enrich_news_with_llm", new=mock.AsyncMock(return_value=sample_news)) as mock_enrich:
             res = client.get("/api/news?limit=10&important_only=true", headers=headers)
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertNotIn("learning_stats", body)
+        self.assertNotIn("laya_status", body)
         self.assertNotIn("human_label", body["items"][0])
-        mock_decide.assert_not_called()
         mock_enrich.assert_awaited_once()
 
-    def test_t0_scan_still_uses_laya_t0_channel(self) -> None:
-        """分时图 5m T+0 扫描接口继续通过 channel='t0' 调用 Laya 模型。"""
+    def test_t0_scan_uses_gbdt_t0_filter(self) -> None:
+        """分时图 5m T+0 扫描接口使用 GBDT 候选过滤，不再调用 Laya 服务。"""
         from unittest import mock
         from fastapi.testclient import TestClient
 
@@ -805,24 +792,34 @@ class SmokeTests(unittest.TestCase):
             }
             for i in range(30)
         ]
-        laya_mock_res = {"sentiment": "bull", "label": "偏利多", "confidence": 80, "engine": "Laya (laya_t0)"}
+        mock_gbdt_res = {
+            "in_candidate": False,
+            "side": "neutral",
+            "prob": None,
+            "prob_pct": None,
+            "passed": False,
+            "strong": False,
+            "pass_threshold": 0.44,
+            "base_rate": 0.36,
+            "engine": "GBDT(t0)",
+        }
         client = TestClient(app)
         headers = {"X-Local-Token": app.state.api_token}
         with mock.patch("app.main.futures_provider.fetch_index_5m_klines", new=mock.AsyncMock(return_value=("中证1000", bars))), \
              mock.patch("app.main.futures_provider.fetch_stock_5m_klines", new=mock.AsyncMock(return_value=("贵州茅台", bars))), \
-             mock.patch("app.main.laya_client.ensure_online", new=mock.AsyncMock(return_value=True)), \
-             mock.patch("app.main.laya_client.decide", new=mock.AsyncMock(return_value=laya_mock_res)) as mock_decide, \
+             mock.patch("app.main.gbdt_t0_filter.predict", return_value=mock_gbdt_res) as mock_predict, \
+             mock.patch("app.main.gbdt_t0_filter.get_status", return_value={"ready": True, "trained_at": "2026-12-26", "pass_threshold": 0.44, "metrics": {}}), \
              mock.patch("app.main.training_store.get_today_t0_signals", return_value=[]):
             res = client.get("/api/t0/scan?index_code=000852&stock_code=600519&watchlist=600519", headers=headers)
         self.assertEqual(res.status_code, 200)
         body = res.json()
         self.assertEqual(body["index_code"], "000852")
+        self.assertNotIn("laya_status", body)
         self.assertNotIn("learning_stats", body)
-        self.assertGreaterEqual(mock_decide.await_count, 1)
-        for call in mock_decide.await_args_list:
-            self.assertEqual(call.kwargs.get("channel"), "t0")
-        self.assertIn("laya_t0", body["im"]["engine"])
-        self.assertIn("laya_t0", body["focus_stock"]["engine"])
+        self.assertTrue(body["gbdt_status"]["ready"])
+        self.assertGreaterEqual(mock_predict.call_count, 2)
+        self.assertIn("GBDT(t0)", body["im"]["engine"])
+        self.assertIn("GBDT(t0)", body["focus_stock"]["engine"])
 
     def test_primary_mode_routes_backup_only_capabilities_to_backup(self) -> None:
         mgr = DualChannelManager(cooldown_seconds=180, fail_threshold=2)

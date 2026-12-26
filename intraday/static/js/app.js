@@ -1509,22 +1509,22 @@
     showToast("复盘快照已导出", `已下载 A股复盘_${dateStr}.md`, "info");
   }
 
-  function renderAiStatus(aiStatus, layaStatus) {
+  function renderAiStatus(aiStatus, gbdtStatus) {
     const badge = document.getElementById("aiEngineBadge");
     if (badge) {
-      if (layaStatus && layaStatus.online) {
-        badge.textContent = `Laya T+0 在线 (RTX 3060)`;
-        badge.className = "badge badge-bull";
-        badge.title = layaStatus.checkpoint || "laya_t0";
-      } else if (aiStatus && aiStatus.cloud_configured) {
+      if (aiStatus && aiStatus.cloud_configured) {
         badge.textContent = `云端LLM: ${aiStatus.cloud_model}`;
         badge.className = "badge badge-bull";
         badge.title = `工作台统一云端 LLM (${aiStatus.cloud_provider})`;
       } else if (aiStatus && aiStatus.ollama_online) {
         badge.textContent = `Ollama: ${aiStatus.model}`;
         badge.className = "badge badge-bull";
+      } else if (gbdtStatus && gbdtStatus.ready) {
+        badge.textContent = "GBDT T+0 在线";
+        badge.className = "badge badge-bull";
+        badge.title = gbdtStatus.trained_at ? `训练时间: ${gbdtStatus.trained_at}` : "models/gbdt_t0.json";
       } else {
-        badge.textContent = "内置极速引擎 (Laya T+0待机)";
+        badge.textContent = "内置极速引擎 (GBDT待训练)";
         badge.className = "badge badge-info";
       }
     }
@@ -1548,7 +1548,7 @@
     } catch (_) {}
   }
 
-  function renderT0HeaderBadge(elId, sig, tagLabel) {
+  function renderT0HeaderBadge(elId, sig, tagLabel, gbdtReady) {
     const el = document.getElementById(elId);
     if (!el) return;
     const trading = isTradingSessionNow();
@@ -1557,11 +1557,21 @@
       return;
     }
     const ind = sig.indicators || {};
-    const indTip = `BOLL:${ind.boll_pos_pct ?? "--"}% | RSI6:${ind.rsi6 ?? "--"} | J:${ind.kdj_j ?? "--"} | 量比:${ind.vol_ratio ?? "--"}`;
+    const gbdt = sig.gbdt || null;
+    const gbdtTip = gbdt && gbdt.in_candidate && gbdt.prob_pct != null
+      ? ` | GBDT:${gbdt.prob_pct}%`
+      : "";
+    const indTip = `BOLL:${ind.boll_pos_pct ?? "--"}% | RSI6:${ind.rsi6 ?? "--"} | J:${ind.kdj_j ?? "--"} | 量比:${ind.vol_ratio ?? "--"}${gbdtTip}`;
 
-    // Only display signal & suggested price levels when win_rate > 90%
+    // Only display live signal & suggested price levels when qualified
     if (!sig.alert_now) {
-      el.innerHTML = `<span class="badge badge-neutral" title="${escapeHtml(tagLabel)} ${escapeHtml(indTip)}">${trading ? "5m 监控中（>90%触发）" : "休市 · 暂停扫描"}</span>`;
+      let idleLabel = trading
+        ? (gbdtReady ? "5m 监控中（共振+GBDT）" : "5m 监控中（>90%触发）")
+        : "休市 · 暂停扫描";
+      if (trading && gbdt && gbdt.in_candidate && gbdt.passed === false && gbdt.prob_pct != null) {
+        idleLabel = `5m 候选中 · GBDT已过滤(${gbdt.prob_pct}%)`;
+      }
+      el.innerHTML = `<span class="badge badge-neutral" title="${escapeHtml(tagLabel)} ${escapeHtml(indTip)}">${escapeHtml(idleLabel)}</span>`;
       return;
     }
 
@@ -1612,8 +1622,9 @@
 
   function renderT0Scan(data) {
     const idxLabel = CORE_INDEX_NAMES[state.selectedIndex] || data.im?.name || "核心指数";
-    renderT0HeaderBadge("imT0HeaderInfo", data.im, idxLabel);
-    renderT0HeaderBadge("stockT0HeaderInfo", data.focus_stock, "自选股");
+    const gbdtReady = Boolean(data.gbdt_status && data.gbdt_status.ready);
+    renderT0HeaderBadge("imT0HeaderInfo", data.im, idxLabel, gbdtReady);
+    renderT0HeaderBadge("stockT0HeaderInfo", data.focus_stock, "自选股", gbdtReady);
 
     // Immediate alert whenever win_rate > 90% on index or any watchlist stock
     _pruneAlertCooldown(Date.now());
@@ -1676,7 +1687,7 @@
       );
       if (!res.ok) throw new Error("5m高抛低吸扫描失败");
       const data = await res.json();
-      renderAiStatus(data.ai_status, data.laya_status);
+      renderAiStatus(data.ai_status, data.gbdt_status);
       renderT0Scan(data);
     } catch (_) {
     } finally {
@@ -1727,7 +1738,7 @@
       const res = await localFetch(`/api/news?limit=18&important_only=${state.newsImportantOnly}`);
       if (!res.ok) throw new Error("快讯拉取失败");
       const data = await res.json();
-      renderAiStatus(data.ai_status, data.laya_status);
+      renderAiStatus(data.ai_status, data.gbdt_status);
 
       const items = data.items || [];
       items.forEach((it) => {

@@ -406,7 +406,6 @@ class RenderLatestReportTests(unittest.TestCase):
 
         with mock.patch.object(mgr, "is_available", return_value=True), \
              mock.patch.object(mgr, "is_online", side_effect=lambda port=None: online_flag.is_set()), \
-             mock.patch.object(mgr, "is_laya_online", return_value=False), \
              mock.patch.object(mgr, "_pick_port", return_value=8787), \
              mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen):
             t1 = threading.Thread(target=_worker)

@@ -19,8 +19,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.analytics.intraday_t0 import analyze_5m_t0_signal, build_5m_state_text
-from app.analytics.laya_adapter import LayaClient
+from app.analytics.gbdt_t0 import GbdtT0Filter
+from app.analytics.intraday_t0 import analyze_5m_t0_signal
 from app.analytics.local_ai import LocalAIEngine
 from app.analytics.microstructure import analyze_intraday_microstructure
 from app.analytics.sentiment import (
@@ -42,7 +42,7 @@ manager = DualChannelManager(cooldown_seconds=180, fail_threshold=2)
 news_provider = BreakingNewsProvider(fuyao_provider=manager.primary, channel_manager=manager)
 futures_provider = FuturesAndKLineProvider()
 ai_engine = LocalAIEngine()
-laya_client = LayaClient()
+gbdt_t0_filter = GbdtT0Filter()
 training_store = TrainingStore()
 _intraday_flow_points: Dict[str, Dict[str, Dict[str, Any]]] = {}
 _microstructure_cache: Dict[tuple, Dict[str, Any]] = {}
@@ -81,7 +81,7 @@ async def _analyze_microstructure_cached(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await asyncio.gather(ai_engine.probe(), laya_client.probe())
+    await ai_engine.probe()
     try:
         yield
     finally:
@@ -90,7 +90,6 @@ async def lifespan(_: FastAPI):
             news_provider.close(),
             futures_provider.close(),
             ai_engine.close(),
-            laya_client.close(),
         )
 
 
@@ -737,7 +736,6 @@ async def get_breaking_news(
     return {
         "timestamp": datetime.now().strftime("%H:%M:%S"),
         "ai_status": ai_engine.get_status(),
-        "laya_status": laya_client.get_status(),
         "items": items,
     }
 
@@ -759,7 +757,6 @@ async def run_ai_direction_advice(
         "advice": advice,
         "history": ai_engine.advice_history,
         "ai_status": ai_engine.get_status(),
-        "laya_status": laya_client.get_status(),
     }
 
 
@@ -783,8 +780,8 @@ async def scan_5m_t0_signals(
         wl_codes.insert(0, stock_code)
     wl_codes = wl_codes[:10]
 
-    idx_task = futures_provider.fetch_index_5m_klines(safe_idx, limit=60)
-    stock_tasks = [futures_provider.fetch_stock_5m_klines(c, limit=60) for c in wl_codes]
+    idx_task = futures_provider.fetch_index_5m_klines(safe_idx, limit=120)
+    stock_tasks = [futures_provider.fetch_stock_5m_klines(c, limit=120) for c in wl_codes]
     idx_res, *stock_results = await asyncio.gather(idx_task, *stock_tasks, return_exceptions=True)
 
     if isinstance(idx_res, Exception):
@@ -794,54 +791,18 @@ async def scan_5m_t0_signals(
         if fetched_name:
             idx_name = fetched_name
 
-    laya_ok = await laya_client.ensure_online()
-
-    # 1. Core index & Watchlist stocks 5m signals (并发调用 Laya 推理)
-    im_sig = analyze_5m_t0_signal(safe_idx, idx_name, idx_bars)
+    # 1. Core index & Watchlist stocks 5m signals (GBDT 候选过滤)
+    im_gbdt = gbdt_t0_filter.predict(idx_bars) if idx_bars else None
+    im_sig = analyze_5m_t0_signal(safe_idx, idx_name, idx_bars, gbdt_result=im_gbdt)
     stock_signals: List[Dict[str, Any]] = []
-    stock_pairs: List[tuple[str, Any, Dict[str, Any]]] = []
     focus_stock_sig: Dict[str, Any] | None = None
 
     for code, res in zip(wl_codes, stock_results):
         if isinstance(res, Exception):
             continue
         name, bars = res
-        sig = analyze_5m_t0_signal(code, name, bars)
-        stock_pairs.append((code, bars, sig))
-
-    if laya_ok:
-        sem_t0 = asyncio.Semaphore(3)
-        t0_tasks = []
-        t0_targets: List[tuple[str, Any, Dict[str, Any]]] = []
-
-        async def _eval_t0(sig_obj: Dict[str, Any]) -> Dict[str, Any] | None:
-            async with sem_t0:
-                return await laya_client.decide(
-                    build_5m_state_text(sig_obj),
-                    "5m T0 decision",
-                    channel="t0",
-                )
-
-        if idx_bars:
-            t0_targets.append((safe_idx, idx_bars, im_sig))
-            t0_tasks.append(_eval_t0(im_sig))
-        for code, bars, sig in stock_pairs:
-            if bars and (code == stock_code or sig["win_rate"] >= 75):
-                t0_targets.append((code, bars, sig))
-                t0_tasks.append(_eval_t0(sig))
-
-        if t0_tasks:
-            t0_results = await asyncio.gather(*t0_tasks, return_exceptions=True)
-            for (code, bars, sig), laya_res in zip(t0_targets, t0_results):
-                if isinstance(laya_res, Exception) or not laya_res:
-                    continue
-                if code == safe_idx:
-                    im_sig = analyze_5m_t0_signal(safe_idx, idx_name, bars, laya_result=laya_res)
-                else:
-                    updated = analyze_5m_t0_signal(code, sig.get("name", code), bars, laya_result=laya_res)
-                    sig.update(updated)
-
-    for code, _, sig in stock_pairs:
+        s_gbdt = gbdt_t0_filter.predict(bars) if bars else None
+        sig = analyze_5m_t0_signal(code, name, bars, gbdt_result=s_gbdt)
         stock_signals.append(sig)
         if code == stock_code:
             focus_stock_sig = sig
@@ -849,12 +810,12 @@ async def scan_5m_t0_signals(
     if focus_stock_sig is None and stock_signals:
         focus_stock_sig = stock_signals[0]
 
-    # Collect all >90% win-rate alerts (index + any watchlist stock)
+    # Collect all qualified alerts (index + any watchlist stock)
     session = get_trading_session_status()
     is_trading = session["code"] == "trading"
     alerts = [s for s in [im_sig, *stock_signals] if is_trading and s and s.get("alert_now")]
 
-    # Persist all qualified (>90% win-rate) signals for today into SQLite so they never disappear
+    # Persist all qualified signals for today into SQLite so they never disappear
     def _sync_t0_db() -> list[dict[str, Any]]:
         if is_trading and alerts:
             for sig in alerts:
@@ -867,12 +828,21 @@ async def scan_5m_t0_signals(
         "timestamp": datetime.now().strftime("%H:%M:%S"),
         "index_code": safe_idx,
         "ai_status": ai_engine.get_status(),
-        "laya_status": laya_client.get_status(),
+        "gbdt_status": gbdt_t0_filter.get_status(),
         "im": im_sig,
         "focus_stock": focus_stock_sig,
         "watchlist_signals": stock_signals,
         "alerts": alerts,
         "history": today_history,
+    }
+
+
+@app.post("/api/t0/reload")
+def reload_t0_gbdt() -> Dict[str, Any]:
+    ok = gbdt_t0_filter.reload()
+    return {
+        "status": "reloaded" if ok else "not_found",
+        "gbdt_status": gbdt_t0_filter.get_status(),
     }
 
 
@@ -914,9 +884,6 @@ if STATIC_DIR.exists():
 
 @app.get("/")
 async def index_page() -> HTMLResponse:
-    # Opening the workbench in Chrome automatically wakes up local Laya RTX 3060 server on demand
-    if not await laya_client.ensure_online():
-        laya_client.spawn_if_needed()
     text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     meta = f'<meta name="ashare-token" content="{html_lib.escape(app.state.api_token, quote=True)}" />'
     if "</head>" in text:

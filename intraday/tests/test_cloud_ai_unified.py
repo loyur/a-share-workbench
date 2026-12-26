@@ -120,8 +120,8 @@ class CloudAiUnifiedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out1[0]["ai"]["engine"], "云端LLM (deepseek-flash)")
         self.assertEqual(out2[0]["ai"]["label"], "重大利多")
 
-    async def test_intraday_t0_laya_integration(self) -> None:
-        # 验证 intraday_t0 保持原 Laya 文案（前横盘后急跌至下轨触发 buy_pts >= 40）
+    async def test_intraday_t0_gbdt_integration(self) -> None:
+        # 验证 intraday_t0 集成 GBDT 候选过滤（前横盘后急跌至下轨触发 buy_pts >= 40）
         bars = [
             {
                 "time": f"10:{i:02d}",
@@ -136,9 +136,19 @@ class CloudAiUnifiedTests(unittest.IsolatedAsyncioTestCase):
         bars.append({"time": "10:31", "open": 10.95, "high": 10.96, "low": 10.60, "close": 10.62, "volume": 2000})
         bars.append({"time": "10:32", "open": 10.62, "high": 10.65, "low": 10.20, "close": 10.25, "volume": 3000})
         bars.append({"time": "10:33", "open": 10.25, "high": 10.35, "low": 10.10, "close": 10.28, "volume": 4000})
-        laya_mock = {"sentiment": "bull", "label": "偏利多", "confidence": 82, "engine": "Laya (laya-t0)"}
-        sig = intraday_t0.analyze_5m_t0_signal("600519", "贵州茅台", bars, laya_result=laya_mock)
-        self.assertEqual(sig["engine"], "5m共振 + Laya (laya-t0)")
+        gbdt_mock = {
+            "in_candidate": True,
+            "side": "buy",
+            "prob": 0.62,
+            "prob_pct": 62,
+            "passed": True,
+            "strong": True,
+            "pass_threshold": 0.44,
+            "base_rate": 0.36,
+            "engine": "GBDT(t0)",
+        }
+        sig = intraday_t0.analyze_5m_t0_signal("600519", "贵州茅台", bars, gbdt_result=gbdt_mock)
+        self.assertEqual(sig["engine"], "5m共振 + GBDT(t0)")
         self.assertEqual(sig["action_type"], "buy")
 
     async def test_gemini_uses_header_instead_of_query(self) -> None:

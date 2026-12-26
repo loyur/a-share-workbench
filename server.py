@@ -497,7 +497,7 @@ class WatchlistAiRunIn(BaseModel):
 
 
 class IntradayProcessManager:
-    """按需托管盘中盯盘后端（a-share-workbench），盘后时段不启动以保持 0 显存占用，关窗不杀 Laya(8790)"""
+    """按需托管盘中盯盘后端（8787），盘后时段不启动，关窗时自动停止"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -529,19 +529,8 @@ class IntradayProcessManager:
         except Exception:
             return False
 
-    def is_laya_online(self) -> bool:
-        if not self._is_port_open(8790):
-            return False
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:8790/health", timeout=0.8) as resp:
-                return resp.status == 200
-        except Exception:
-            return False
-
     def _pick_port(self, preferred: int = 8787) -> int:
         for port in [preferred] + list(range(8788, 8820)):
-            if port == 8790:
-                continue
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 if s.connect_ex(("127.0.0.1", port)) != 0:
                     return port
@@ -557,7 +546,6 @@ class IntradayProcessManager:
                     "url": f"http://127.0.0.1:{self._port}",
                     "managed": self._managed,
                     "already_running": True,
-                    "laya_online": self.is_laya_online(),
                 }
             if not self.is_available():
                 raise RuntimeError(f"未找到盘中工作台目录: {INTRADAY_DIR}")
@@ -594,7 +582,6 @@ class IntradayProcessManager:
                     "url": f"http://127.0.0.1:{port}",
                     "managed": True,
                     "already_running": already_starting,
-                    "laya_online": self.is_laya_online(),
                 }
             if proc.poll() is not None:
                 raise RuntimeError(f"盘中工作台后端启动失败（退出码 {proc.returncode}）")
@@ -603,21 +590,16 @@ class IntradayProcessManager:
         raise RuntimeError("盘中工作台后端启动超时（15s）")
 
     def status(self) -> dict[str, Any]:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_online = pool.submit(self.is_online, self._port)
-            fut_laya = pool.submit(self.is_laya_online)
-            online = fut_online.result()
-            laya_online = fut_laya.result()
+        online = self.is_online(self._port)
         return {
             "intraday_exists": self.is_available(),
             "intraday_online": online,
             "intraday_port": self._port if online else None,
             "intraday_managed": self._managed,
-            "laya_online": laya_online,
         }
 
     def shutdown_if_managed(self) -> None:
-        """仅停止本壳拉起的盘中 FastAPI（8787），绝不终止 8790 Laya 服务"""
+        """停止本壳拉起的盘中 FastAPI（8787）"""
         with self._lock:
             if self._managed and self._proc and self._proc.poll() is None:
                 try:

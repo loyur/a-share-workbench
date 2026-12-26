@@ -222,7 +222,7 @@
           if (!res.ok || !info.url) throw new Error(info.detail || "启动失败");
           state.intradayOrigin = info.url;
           const badge = $("engineStatus");
-          badge.textContent = info.laya_online ? "盘中在线 · Laya已就绪" : "盘中在线 · Laya按需待机";
+          badge.textContent = "盘中在线 · GBDT已就绪";
           badge.classList.add("online");
 
           const q = new URLSearchParams({
@@ -324,7 +324,7 @@
           $("sessionTag").textContent = st.session_label || "就绪";
           if (st.intraday_online) {
             const b = $("engineStatus");
-            b.textContent = st.laya_online ? "盘中在线 · Laya已就绪" : "盘中在线";
+            b.textContent = "盘中在线 · GBDT已就绪";
             b.classList.add("online");
           }
           const initialTab = reqTab || (reqDate ? "review" : st.recommended_tab || "review");

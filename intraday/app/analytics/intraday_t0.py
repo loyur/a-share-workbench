@@ -93,11 +93,12 @@ def analyze_5m_t0_signal(
     code: str,
     name: str,
     bars: List[Dict[str, Any]],
-    laya_result: Dict[str, Any] | None = None,
+    gbdt_result: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """
     Analyze 5-minute K-line multi-factor confluence for intraday High-Sell (高抛) / Low-Buy (低吸).
-    Strict calibration: Win rate > 90% ONLY when >= 4 independent 5m factors strongly align.
+    When `gbdt_result` is provided for a candidate bar, uses its Platt-calibrated probability
+    to gate false signals and replace the heuristic `win_rate` display.
     """
     if len(bars) < 22:
         return {
@@ -108,6 +109,9 @@ def analyze_5m_t0_signal(
             "action": "观望等待",
             "action_type": "neutral",
             "win_rate": 50,
+            "rule_score": 0,
+            "rule_win_rate": 50,
+            "gbdt": None,
             "alert_now": False,
             "reasons": ["5分钟K线样本不足22根，暂不触发信号"],
             "indicators": {},
@@ -219,20 +223,10 @@ def analyze_5m_t0_signal(
         sell_pts += 8
         sell_reasons.append(f"高于5m均价线+{vwap_dev_pct}%")
 
-    # Optional Laya RTX 3060 confirmation adjustment (+/- 4%)
-    engine_label = "5m量化共振引擎"
-    if laya_result:
-        engine_label = f"5m共振 + {laya_result.get('engine', 'Laya')}"
-        l_sent = str(laya_result.get("sentiment", "neutral"))
-        if l_sent.startswith("bull") and buy_pts > sell_pts:
-            buy_pts += 4
-            buy_reasons.append(f"Laya确认偏多({laya_result.get('confidence', 60)}%)")
-        elif l_sent.startswith("bear") and sell_pts > buy_pts:
-            sell_pts += 4
-            sell_reasons.append(f"Laya确认偏空({laya_result.get('confidence', 60)}%)")
+    engine_label = "5m共振 + GBDT(t0)" if gbdt_result else "5m量化共振引擎"
 
-    # Convert confluence score into calibrated win-rate (50 - 97)
-    # Require >= 82 confluence points to cross > 90% win-rate alert threshold
+    # Convert confluence score into heuristic win-rate (50 - 97)
+    # Require >= 82 confluence points to cross > 90% win-rate alert threshold when GBDT is absent
     def pts_to_winrate(pts: float) -> int:
         if pts >= 82:
             return min(97, int(round(91 + (pts - 82) * 0.35)))
@@ -242,26 +236,59 @@ def analyze_5m_t0_signal(
             return int(round(58 + (pts - 30) * 0.55))
         return int(round(50 + pts * 0.25))
 
+    rule_score = int(round(max(buy_pts, sell_pts)))
     if buy_pts >= sell_pts and buy_pts >= 40:
-        win_rate = pts_to_winrate(buy_pts)
+        rule_win_rate = pts_to_winrate(buy_pts)
         raw_type = "buy"
         reasons = buy_reasons
     elif sell_pts > buy_pts and sell_pts >= 40:
-        win_rate = pts_to_winrate(sell_pts)
+        rule_win_rate = pts_to_winrate(sell_pts)
         raw_type = "sell"
         reasons = sell_reasons
     else:
-        win_rate = max(50, pts_to_winrate(max(buy_pts, sell_pts)))
+        rule_win_rate = max(50, pts_to_winrate(max(buy_pts, sell_pts)))
         raw_type = "neutral"
         reasons = []
 
-    # Strictly surface High-Sell / Low-Buy signal ONLY when win_rate > 90%
-    is_qualified = win_rate > 90 and raw_type in ("buy", "sell")
+    win_rate = rule_win_rate
+    gbdt_applied = False
+    gbdt_blocked = False
+    gbdt_block_reason = ""
+    gbdt_block_action = ""
+
+    if (
+        gbdt_result
+        and gbdt_result.get("in_candidate")
+        and gbdt_result.get("prob") is not None
+        and raw_type in ("buy", "sell")
+        and gbdt_result.get("side") == raw_type
+    ):
+        gbdt_applied = True
+        gbdt_pct = int(gbdt_result.get("prob_pct", round(float(gbdt_result["prob"]) * 100.0)))
+        thr_pct = int(round(float(gbdt_result.get("pass_threshold", 0.50)) * 100.0))
+        base_pct = int(round(float(gbdt_result.get("base_rate", 0.38)) * 100.0))
+        win_rate = gbdt_pct
+        if gbdt_result.get("passed"):
+            is_qualified = (rule_win_rate >= 80) or (bool(gbdt_result.get("strong")) and rule_win_rate >= 70)
+            reasons = [f"GBDT校准胜率{gbdt_pct}%（阈值{thr_pct}%，基准{base_pct}%）"] + list(reasons)
+        else:
+            is_qualified = False
+            gbdt_blocked = True
+            gbdt_block_action = f"GBDT过滤({gbdt_pct}%)"
+            gbdt_block_reason = f"GBDT候选过滤拦截：校准胜率{gbdt_pct}% < 阈值{thr_pct}%（疑似假信号）"
+    else:
+        # Strictly surface High-Sell / Low-Buy signal ONLY when rule win_rate > 90%
+        is_qualified = rule_win_rate > 90 and raw_type in ("buy", "sell")
+
     action_type = raw_type if is_qualified else "neutral"
     if is_qualified and action_type == "buy":
         action = "强低吸信号"
     elif is_qualified and action_type == "sell":
         action = "强高抛信号"
+    elif gbdt_blocked:
+        action = gbdt_block_action
+    elif gbdt_applied:
+        action = f"候选中({win_rate}%)"
     else:
         action = "暂无 >90% 信号"
 
@@ -304,6 +331,8 @@ def analyze_5m_t0_signal(
     elif is_qualified and action_type == "sell":
         advice_text = f"建议高抛点位：{sell_lo:.2f} ~ {sell_hi:.2f}"
         reasons = [advice_text] + reasons[:3]
+    elif gbdt_blocked:
+        reasons = [gbdt_block_reason]
     else:
         reasons = ["当前未触发胜率 >90% 的高抛/低吸信号，保持静默监控"]
 
@@ -316,6 +345,9 @@ def analyze_5m_t0_signal(
         "action": action,
         "action_type": action_type,  # "buy" | "sell" | "neutral"
         "win_rate": win_rate,
+        "rule_score": rule_score,
+        "rule_win_rate": rule_win_rate,
+        "gbdt": gbdt_result,
         "alert_now": is_qualified,
         "advice_text": advice_text,
         "reasons": reasons[:4],
@@ -339,14 +371,3 @@ def analyze_5m_t0_signal(
         },
         "engine": engine_label,
     }
-
-
-def build_5m_state_text(sig: Dict[str, Any]) -> str:
-    ind = sig.get("indicators", {})
-    return (
-        f"[5分钟K线] {sig['name']}({sig['code']}) 现价:{sig['price']} "
-        f"BOLL位置:{ind.get('boll_pos_pct', 50)}% RSI6:{ind.get('rsi6', 50)} "
-        f"KDJ-J:{ind.get('kdj_j', 50)} MACD柱:{ind.get('macd_hist', 0)} "
-        f"量比:{ind.get('vol_ratio', 1)} 均价偏离:{ind.get('vwap_dev_pct', 0)}% "
-        f"信号:{sig['action']}({sig['win_rate']}%)"
-    )
