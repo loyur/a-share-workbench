@@ -417,6 +417,13 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
             if not w.get("matched"):
                 wl_cards.append(f'<div class="callout">未能匹配自选股：{esc(w.get("input"))}（{esc(w.get("error"))}）</div>')
                 continue
+            if w.get("close") is None:
+                wl_cards.append(
+                    f'<div class="callout"><strong>{esc(w.get("name") or w.get("input"))}</strong>'
+                    f'（{esc(w.get("symbol") or w.get("ts_code") or "-")}）：'
+                    f'{esc(w.get("error") or "近期无日线数据（可能停牌）")}</div>'
+                )
+                continue
             sym = w.get("symbol")
             wc = wl_comments.get(sym, {})
             pct = w.get("pct_chg")
@@ -450,7 +457,11 @@ def render_html(data: dict[str, Any], analysis: dict[str, Any], has_analysis: bo
                 float_warn += f'<div class="float-warn">减持提醒：{esc(hr0.get("ann_date"))} {esc(hr0.get("holder_name"))} 减持 {fmt_num(hr0.get("change_ratio_pct"))}%</div>'
             fc = w.get("latest_forecast")
             if isinstance(fc, dict) and fc.get("is_negative"):
-                float_warn += f'<div class="float-warn">业绩预告：{esc(fc.get("ann_date"))} {esc(fc.get("type"))} ({fc.get("p_change_min")}%~{fc.get("p_change_max")}%)</div>'
+                p_min = fc.get("p_change_min")
+                p_max = fc.get("p_change_max")
+                p_min_txt = f"{p_min}%" if p_min is not None else "--"
+                p_max_txt = f"{p_max}%" if p_max is not None else "--"
+                float_warn += f'<div class="float-warn">业绩预告：{esc(fc.get("ann_date"))} {esc(fc.get("type"))} ({p_min_txt}~{p_max_txt})</div>'
 
             def _fmt_flow_html(wan: Any) -> str:
                 if wan is None:
@@ -1006,10 +1017,16 @@ def render_markdown(data: dict[str, Any], analysis: dict[str, Any], has_analysis
         if not w.get("matched"):
             lines.append(f"- 未匹配：`{w.get('input')}`")
             continue
+        if w.get("close") is None:
+            lines.append(
+                f"- **{w.get('name') or w.get('input')}（`{w.get('symbol') or w.get('ts_code') or '-'}`）**："
+                f"{w.get('error') or '近期无日线数据（可能停牌）'}"
+            )
+            continue
         wc = wl_comments.get(w.get("symbol"), {})
-        pnl_part = f"｜成本 {fmt_num(w['cost_price'])}，浮盈 {fmt_pct(w['pnl_pct'])}" if w.get("cost_price") is not None else ""
-        mf_part = f"｜主力净流 {w['main_net_flow_wan']:+.1f}万" if w.get("main_net_flow_wan") is not None else ""
-        alert_part = f"｜**预警：{w['alert_message']}**" if w.get("alert_message") else ""
+        pnl_part = f"｜成本 {fmt_num(w.get('cost_price'))}，浮盈 {fmt_pct(w.get('pnl_pct'))}" if w.get("cost_price") is not None else ""
+        mf_part = f"｜主力净流 {float(w['main_net_flow_wan']):+.1f}万" if w.get("main_net_flow_wan") is not None else ""
+        alert_part = f"｜**预警：{w.get('alert_message')}**" if w.get("alert_message") else ""
         tag_part = f"[{wc['status_tag']}] " if wc.get("status_tag") else ""
         lvl_part = (
             f" 支撑 {fmt_num(wc.get('support_level'))} / 压力 {fmt_num(wc.get('resistance_level'))}。"
@@ -1022,12 +1039,16 @@ def render_markdown(data: dict[str, Any], analysis: dict[str, Any], has_analysis
         if p and wc.get("trend_note"):
             prob_part += f"（{wc['trend_note']}）"
         vwap_part = (
-            f"，20日均成本 {fmt_num(w['vwap_20d'])}（{fmt_pct(w.get('bias_vwap20_pct'))}）"
+            f"，20日均成本 {fmt_num(w.get('vwap_20d'))}（{fmt_pct(w.get('bias_vwap20_pct'))}）"
             if w.get("vwap_20d") is not None
             else ""
         )
         lines.append(
-            f"- {tag_part}**{w['name']}（`{w['symbol']}`）**：收盘 {fmt_num(w['close'])}（{fmt_pct(w['pct_chg'])}），成交 {fmt_num(w['amount_yi'])}亿，市值 {fmt_num(w['total_mv_yi'],1)}亿，PE {w.get('pe_ttm','-')}，MA5/10/20 = {fmt_num(w['ma5'])}/{fmt_num(w['ma10'])}/{fmt_num(w['ma20'])}{vwap_part}{mf_part}{pnl_part}{alert_part}。{lvl_part}**技术分析**：{tech_txt}{prob_part}"
+            f"- {tag_part}**{w.get('name') or w.get('input')}（`{w.get('symbol') or w.get('ts_code') or '-'}`）**："
+            f"收盘 {fmt_num(w.get('close'))}（{fmt_pct(w.get('pct_chg'))}），成交 {fmt_num(w.get('amount_yi'))}亿，"
+            f"市值 {fmt_num(w.get('total_mv_yi'),1)}亿，PE {w.get('pe_ttm','-')}，"
+            f"MA5/10/20 = {fmt_num(w.get('ma5'))}/{fmt_num(w.get('ma10'))}/{fmt_num(w.get('ma20'))}{vwap_part}{mf_part}{pnl_part}{alert_part}。"
+            f"{lvl_part}**技术分析**：{tech_txt}{prob_part}"
         )
 
     lines += ["", "## 六、历史推荐跟踪与前日预判复盘", ""]
@@ -1066,13 +1087,15 @@ def rebuild_archive_index():
         date_iso = p.stem
         ym = date_iso[:7]
         meta_path = DATA_DIR / f"{date_iso}_analysis.json"
-        has_ana = meta_path.exists()
-        headline = ""
-        if has_ana:
+        ana_obj = None
+        if meta_path.exists():
             try:
-                headline = json.loads(meta_path.read_text(encoding="utf-8")).get("market_headline", "")
+                ana_obj = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
-                pass
+                ana_obj = None
+        has_ana = has_full_market_analysis(ana_obj)
+        if has_ana and isinstance(ana_obj, dict):
+            headline = str(ana_obj.get("market_headline") or "")
         else:
             headline = "纯行情数据报告（AI 点评待补充）"
         grouped.setdefault(ym, []).append((date_iso, f"reports/{p.name}", headline, has_ana))
@@ -1294,6 +1317,17 @@ def render_date(date_iso: str, rebuild_archive: bool = True) -> dict[str, Any]:
 
     with FileRunLock(f"render_report:{date_iso}"):
         data = json.loads(data_path.read_text(encoding="utf-8"))
+        if data.get("is_trading_day") is False:
+            return {
+                "date_iso": date_iso,
+                "skipped": True,
+                "is_trading_day": False,
+                "html_path": None,
+                "md_path": None,
+                "has_analysis": False,
+                "rebuild_archive": False,
+                "is_latest": False,
+            }
         analysis = json.loads(analysis_path.read_text(encoding="utf-8")) if analysis_path.exists() else {}
         has_analysis = has_full_market_analysis(analysis)
 
@@ -1341,6 +1375,9 @@ def main():
 
     date_iso = args.date or datetime.datetime.now().strftime("%Y-%m-%d")
     res = render_date(date_iso, rebuild_archive=not args.skip_archive)
+    if res.get("skipped"):
+        print(f"SKIP: {date_iso} 为非交易日/休市，跳过报告渲染")
+        return
     latest_desc = str(LATEST_HTML_PATH) if res.get("is_latest") else f"(历史日期，未覆盖 {LATEST_HTML_PATH})"
     print(
         f"OK: rendered {res['html_path']}, {res['md_path']}, {latest_desc}"

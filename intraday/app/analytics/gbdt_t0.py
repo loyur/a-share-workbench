@@ -8,6 +8,7 @@ from __future__ import annotations
 import bisect
 import json
 import math
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -626,6 +627,7 @@ class GbdtT0Filter:
     def __init__(self, model_path: Path = DEFAULT_GBDT_MODEL_PATH, mtime_check_interval: float = 2.0) -> None:
         self.model_path = Path(model_path)
         self._mtime_check_interval = float(mtime_check_interval)
+        self._lock = threading.Lock()
         self._model: Optional[Dict[str, Any]] = None
         self._mtime: Optional[float] = None
         self._last_check_ts: float = 0.0
@@ -645,55 +647,62 @@ class GbdtT0Filter:
             return False
         return True
 
-    def reload(self) -> bool:
+    def reload(self, preserve_on_error: bool = False) -> bool:
         """Force reload from `self.model_path`. Returns True if a valid model is loaded."""
-        self._last_check_ts = time.monotonic()
-        self._loaded_once = True
-        if not self.model_path.exists():
-            self._model = None
-            self._mtime = None
-            return False
-        try:
-            st = self.model_path.stat()
-            data = json.loads(self.model_path.read_text(encoding="utf-8"))
-            if not self._validate_model(data):
-                self._model = None
-                self._mtime = None
-                return False
-            self._model = data
-            self._mtime = st.st_mtime
-            return True
-        except Exception:
-            self._model = None
-            self._mtime = None
-            return False
-
-    def _ensure_loaded(self) -> bool:
-        now = time.monotonic()
-        if not self._loaded_once:
-            return self.reload()
-        if now - self._last_check_ts >= self._mtime_check_interval:
-            self._last_check_ts = now
+        with self._lock:
+            self._last_check_ts = time.monotonic()
+            self._loaded_once = True
             if not self.model_path.exists():
                 self._model = None
                 self._mtime = None
                 return False
             try:
-                cur_mtime = self.model_path.stat().st_mtime
-            except OSError:
-                return self._model is not None
-            if self._mtime != cur_mtime:
-                return self.reload()
-        return self._model is not None
+                st = self.model_path.stat()
+                data = json.loads(self.model_path.read_text(encoding="utf-8"))
+                if not self._validate_model(data):
+                    if not (preserve_on_error and self._model is not None):
+                        self._model = None
+                        self._mtime = None
+                    return preserve_on_error and self._model is not None
+                self._model = data
+                self._mtime = st.st_mtime
+                return True
+            except Exception:
+                if not (preserve_on_error and self._model is not None):
+                    self._model = None
+                    self._mtime = None
+                return preserve_on_error and self._model is not None
+
+    def _ensure_loaded(self) -> bool:
+        with self._lock:
+            need_init = not self._loaded_once
+            now = time.monotonic()
+            if not need_init:
+                if now - self._last_check_ts < self._mtime_check_interval:
+                    return self._model is not None
+                self._last_check_ts = now
+                if not self.model_path.exists():
+                    self._model = None
+                    self._mtime = None
+                    return False
+                try:
+                    cur_mtime = self.model_path.stat().st_mtime
+                except OSError:
+                    return self._model is not None
+                if self._mtime == cur_mtime:
+                    return self._model is not None
+        return self.reload(preserve_on_error=not need_init)
 
     def predict(self, bars: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        if not self._ensure_loaded() or self._model is None:
+        if not self._ensure_loaded():
+            return None
+        with self._lock:
+            model = self._model
+        if model is None:
             return None
         feat_row = extract_5m_features_single(bars)
         if feat_row is None:
             return None
-
-        model = self._model
         pass_thr = float(model.get("pass_threshold", 0.50))
         strong_thr = float(model.get("strong_threshold", 0.60))
         base_rate = float(model.get("base_rate", 0.38))
@@ -744,7 +753,9 @@ class GbdtT0Filter:
 
     def get_status(self) -> Dict[str, Any]:
         ready = self._ensure_loaded()
-        if not ready or self._model is None:
+        with self._lock:
+            model = self._model
+        if not ready or model is None:
             return {
                 "ready": False,
                 "model_path": str(self.model_path),
@@ -753,17 +764,17 @@ class GbdtT0Filter:
                 "side_thresholds": None,
                 "metrics": {},
             }
-        side_map = self._model.get("side_calibration")
+        side_map = model.get("side_calibration")
         side_thresholds: Optional[Dict[str, float]] = None
         if isinstance(side_map, dict):
-            st_buy = resolve_side_calibration(self._model, "buy")["pass_threshold"]
-            st_sell = resolve_side_calibration(self._model, "sell")["pass_threshold"]
+            st_buy = resolve_side_calibration(model, "buy")["pass_threshold"]
+            st_sell = resolve_side_calibration(model, "sell")["pass_threshold"]
             side_thresholds = {"buy": st_buy, "sell": st_sell}
         return {
             "ready": True,
             "model_path": str(self.model_path),
-            "trained_at": str(self._model.get("trained_at", "")),
-            "pass_threshold": self._model.get("pass_threshold"),
+            "trained_at": str(model.get("trained_at", "")),
+            "pass_threshold": model.get("pass_threshold"),
             "side_thresholds": side_thresholds,
-            "metrics": dict(self._model.get("metrics") or {}),
+            "metrics": dict(model.get("metrics") or {}),
         }

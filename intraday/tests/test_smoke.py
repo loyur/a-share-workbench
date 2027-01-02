@@ -890,6 +890,54 @@ class SmokeTests(unittest.TestCase):
             else:
                 main_mod._intraday_flow_points[today] = old_bucket
 
+    def test_fuyao_limit_exact_false_on_stats_failure_and_skips_missing_index(self) -> None:
+        import asyncio
+        from app.providers.fuyao import FuyaoProvider
+
+        prov = FuyaoProvider(timeout=1.5, api_key="test-key")
+
+        async def _fake_get(path: str, params=None, retries: int = 2):
+            if path == "/api/a-share-index/prices/snapshot":
+                return {
+                    "item": [
+                        {
+                            "thscode": "000001.SH",
+                            "last_price": 3400.0,
+                            "price_change": 10.0,
+                            "price_change_ratio_pct": 0.3,
+                            "prev_price": 3390.0,
+                            "volume": 1e8,
+                            "turnover": 4e11,
+                        }
+                    ]
+                }
+            raise RuntimeError("stats unavailable")
+
+        prov._get = _fake_get  # type: ignore[method-assign]
+        try:
+            res = asyncio.run(prov.fetch_indices_and_breadth())
+            self.assertEqual([x["code"] for x in res["indices"]], ["000001"])
+            self.assertFalse(res["breadth"]["limit_exact"])
+            self.assertIn("暂不可用", res["breadth"]["note"])
+        finally:
+            asyncio.run(prov.close())
+
+    def test_tencent_search_stocks_preserves_utf8_and_decodes_escapes(self) -> None:
+        import asyncio
+        import httpx
+        from unittest import mock
+        from app.providers.backup import TencentProvider
+
+        prov = TencentProvider()
+        raw_text = 'v_hint="sh~600519~贵州\\u8305\\u53f0~gzmt~GP^sz~300750~宁德时代~ndsd~GP";'
+        fake_resp = httpx.Response(200, text=raw_text)
+        try:
+            with mock.patch.object(prov, "_get_with_retry", new=mock.AsyncMock(return_value=fake_resp)):
+                items = asyncio.run(prov.search_stocks("mt", limit=5))
+            self.assertEqual([x["name"] for x in items], ["贵州茅台", "宁德时代"])
+        finally:
+            asyncio.run(prov.close())
+
 
 if __name__ == "__main__":
     unittest.main()

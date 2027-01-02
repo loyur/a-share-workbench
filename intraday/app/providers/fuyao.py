@@ -232,7 +232,9 @@ class FuyaoProvider(BaseMarketProvider):
 
         for meta in CORE_INDICES:
             ths = to_thscode(meta["code"]) or ""
-            row = items_map.get(ths, {})
+            row = items_map.get(ths)
+            if not row:
+                continue
             price = _safe_float(row.get("last_price"))
             chg = _safe_float(row.get("price_change"))
             pct = _safe_float(row.get("price_change_ratio_pct"))
@@ -256,17 +258,26 @@ class FuyaoProvider(BaseMarketProvider):
                 }
             )
 
+        stat_ok = not isinstance(stat_data, Exception) and isinstance(stat_data, dict)
         limit_up = 0
         broken_limit = 0
         seal_rate_pct = 0.0
-        if not isinstance(stat_data, Exception) and isinstance(stat_data, dict):
+        if stat_ok:
             limit_up = _safe_int(stat_data.get("limit_up_stock_count"))
             broken_limit = _safe_int(stat_data.get("open_stock_count"))
             seal_rate_pct = round(_safe_float(stat_data.get("seal_rate")) * 100.0, 1)
 
+        ld_ok = not isinstance(ld_data, Exception) and isinstance(ld_data, dict)
         limit_down = 0
-        if not isinstance(ld_data, Exception) and isinstance(ld_data, dict):
+        if ld_ok:
             limit_down = _safe_int((ld_data.get("pagination") or {}).get("total"))
+
+        limit_exact = bool(stat_ok or ld_ok)
+        note = (
+            "同花顺官方 Fuyao 指数快照 + 精准涨跌停统计"
+            if limit_exact
+            else "同花顺官方 Fuyao 指数快照（涨跌停统计暂不可用）"
+        )
 
         return {
             "indices": indices,
@@ -284,8 +295,8 @@ class FuyaoProvider(BaseMarketProvider):
                 "strong_down": limit_down,
                 "total_turnover": total_turnover,
                 "estimated": False,
-                "limit_exact": True,
-                "note": "同花顺官方 Fuyao 指数快照 + 精准涨跌停统计",
+                "limit_exact": limit_exact,
+                "note": note,
             },
         }
 

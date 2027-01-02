@@ -508,6 +508,18 @@ class FullAiReviewAndSyncTests(unittest.TestCase):
             self.assertEqual(len(server.JOBS[job_id]["logs"]), server._MAX_JOB_LOGS)
             self.assertGreater(server.JOBS[job_id]["log_dropped"], 0)
 
+    def test_normalize_full_analysis_marks_fallback_on_unrecognized_dict(self) -> None:
+        day = _rich_day_data("2026-12-16")
+        fb = ai_review._generate_rule_full_analysis("2026-12-16", day, "2026-12-16 20:00:00")
+        out = ai_review._normalize_full_analysis(
+            {"unexpected_key": "value"},
+            day,
+            "Gemini (gemini-2.5-flash)",
+            "2026-12-16 20:00:00",
+            fb,
+        )
+        self.assertEqual(out["ai_engine"], fb["ai_engine"])
+
 
 if __name__ == "__main__":
     unittest.main()

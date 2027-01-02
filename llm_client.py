@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -110,19 +111,28 @@ def resolve_timeout(
 
 
 def extract_json_payload(text: str) -> Any:
-    """从模型输出中提取合法 JSON（兼容 <think> 标签和 Markdown 代码围栏）"""
+    """从模型输出中提取首个合法 JSON 对象/数组（兼容 <think> 标签、Markdown 代码围栏与前后说明文字）"""
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
     fence = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.S | re.I)
-    if fence:
-        cleaned = fence.group(1).strip()
-    try:
-        return json.loads(cleaned)
-    except Exception:
-        pass
-    m = re.search(r"(\{.*\}|\[.*\])", cleaned, flags=re.S)
-    if not m:
-        raise ValueError("模型输出中未找到合法 JSON")
-    return json.loads(m.group(1))
+    candidates = [fence.group(1).strip(), cleaned] if fence else [cleaned]
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            return json.loads(cand)
+        except Exception:
+            pass
+        for idx, ch in enumerate(cand):
+            if ch not in "{[":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(cand, idx)
+                if isinstance(obj, (dict, list)):
+                    return obj
+            except Exception:
+                continue
+    raise ValueError("模型输出中未找到合法 JSON")
 
 
 def build_gemini_request(
@@ -136,9 +146,10 @@ def build_gemini_request(
     api_key = str(cfg.get("gemini_api_key") or "").strip()
     if not api_key:
         raise RuntimeError("未配置 Gemini API Key")
-    model = str(cfg.get("gemini_model") or "gemini-2.5-flash").strip()
+    model = str(cfg.get("gemini_model") or "gemini-2.5-flash").strip().removeprefix("models/")
+    safe_model = urllib.parse.quote(model, safe="-._")
     base = str(cfg.get("gemini_base_url") or "https://generativelanguage.googleapis.com").rstrip("/")
-    url = f"{base}/v1beta/models/{model}:generateContent"
+    url = f"{base}/v1beta/models/{safe_model}:generateContent"
     headers = {
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",

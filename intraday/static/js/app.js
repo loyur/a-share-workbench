@@ -5,6 +5,14 @@
   const LOCAL_TOKEN = document.querySelector('meta[name="ashare-token"]')?.getAttribute("content") || "";
   let REVIEW_TOKEN = LOCAL_TOKEN;
 
+  function getParentTargetOrigin() {
+    try {
+      if (REVIEW_API) return new URL(REVIEW_API).origin;
+      if (document.referrer) return new URL(document.referrer).origin;
+    } catch (_) {}
+    return window.location.origin;
+  }
+
   function _withTimeoutSignal(optsSignal, timeoutMs = 15000) {
     if (timeoutMs <= 0 || typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") {
       return optsSignal;
@@ -121,7 +129,7 @@
         body: JSON.stringify({ action, symbol: code, name }),
       });
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ type: "intraday-watchlist-changed" }, "*");
+        window.parent.postMessage({ type: "intraday-watchlist-changed" }, getParentTargetOrigin());
       }
     } catch (_) {}
   }
@@ -1439,7 +1447,7 @@
               `| ${s.time} | ${s.name} (${s.code}) | ${s.action} | ${s.win_rate}% | ${Number(s.price || 0).toFixed(2)} | ${s.advice_text || "-"} |`
           )
           .join("\n")
-      : "| - | 本日未触发胜率 >90% 信号 | - | - | - | - |";
+      : "| - | 本日未触发高置信度 T+0 信号 | - | - | - | - |";
 
     const md = [
       `# A股当日多空与资金复盘 (${d.timestamp})`,
@@ -1467,8 +1475,8 @@
         )
         .join("\n"),
       ``,
-      `## 四、本日 5m 高抛低吸（>90% 信号）记录`,
-      `| 时间 | 标的 | 方向 | 胜率 | 触发价 | 建议点位 |`,
+      `## 四、本日 5m 高抛低吸信号记录`,
+      `| 时间 | 标的 | 方向 | 胜率/概率 | 触发价 | 建议点位 |`,
       `| --- | --- | --- | ---: | ---: | --- |`,
       t0Lines,
       ``,
@@ -1485,7 +1493,7 @@
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           showToast("已写入今日复盘日记", `已追加至 ${targetIso} 复盘日记，切到盘后复盘即可查看`, "info");
           if (window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: "note-appended", date: targetIso }, "*");
+            window.parent.postMessage({ type: "note-appended", date: targetIso }, getParentTargetOrigin());
           }
         })
         .catch(() => {
@@ -1664,8 +1672,9 @@
       if (state.alertCooldown[alertKey]) return;
       state.alertCooldown[alertKey] = Date.now();
       const isBuy = sig.action_type === "buy";
+      const metricLabel = sig.signal_mode === "gbdt" ? `GBDT概率 ${sig.win_rate}%` : `胜率 ${sig.win_rate}%`;
       showToast(
-        `⚡ 5m ${sig.action}（胜率 ${sig.win_rate}%）· ${sig.name}`,
+        `⚡ 5m ${sig.action}（${metricLabel}）· ${sig.name}`,
         sig.advice_text || `现价 ${sig.price}`,
         isBuy ? "bull" : "bear"
       );

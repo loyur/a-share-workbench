@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import datetime
 import hmac
 import html as html_lib
@@ -46,6 +47,7 @@ from common import (
     WATCHLIST_PATH,
     WEB_DIR,
     FileRunLock,
+    _load_trade_cal_cached,
     atomic_write_text,
     build_ai_review_prompt,
     check_data_integrity,
@@ -163,6 +165,7 @@ _NOTES_LOCK = threading.Lock()
 
 _SERVER_CACHE_LOCK = threading.Lock()
 _STOCK_BASIC_CACHE: dict[str, tuple[tuple[bool, int, int], dict[str, Any]]] = {}
+_AI_BACKTEST_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], dict[str, Any]]] = {}
 _SEARCH_DAY_CACHE: dict[
     tuple[str, str, str],
     tuple[tuple[tuple[bool, int, int], ...], list[tuple[str, dict[str, Any]]]],
@@ -179,6 +182,8 @@ def _file_sig(path: Path) -> tuple[bool, int, int]:
 
 _AI_REVIEW_LOCK = threading.Lock()
 _AI_REVIEW_DATES: set[str] = set()
+_WEEKLY_AI_LOCK = threading.Lock()
+_WEEKLY_AI_DATES: set[str] = set()
 
 
 def _job_touches_ai_review(job: dict[str, Any], date_iso: str) -> bool:
@@ -591,9 +596,26 @@ class IntradayProcessManager:
                     "already_running": already_starting,
                 }
             if proc.poll() is not None:
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                        self._managed = False
                 raise RuntimeError(f"盘中工作台后端启动失败（退出码 {proc.returncode}）")
             time.sleep(0.25)
 
+        if not already_starting:
+            with self._lock:
+                if self._proc is proc and self._managed and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    self._proc = None
+                    self._managed = False
         raise RuntimeError("盘中工作台后端启动超时（15s）")
 
     def status(self) -> dict[str, Any]:
@@ -662,9 +684,7 @@ def _run_job_thread(
         cmds.append([py, str(BASE_DIR / "render_report.py"), "--date", date_iso, "--no-open"])
 
     def append_log(line: str) -> None:
-        with JOBS_LOCK:
-            if job_id in JOBS:
-                JOBS[job_id]["logs"].append(line)
+        _append_job_log(job_id, line)
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
@@ -730,9 +750,17 @@ def _build_sync_missing_plan(
 
     now = datetime.datetime.now()
     today_iso = now.strftime("%Y-%m-%d")
+    today_compact = now.strftime("%Y%m%d")
+    today_is_open = now.weekday() < 5
+    cal_cache = _load_trade_cal_cached()
+    if cal_cache and isinstance(cal_cache.get("rows"), list):
+        for r in cal_cache["rows"]:
+            if isinstance(r, dict) and str(r.get("cal_date") or "") == today_compact:
+                today_is_open = int(r.get("is_open", 0)) == 1
+                break
     if (
         body.include_missing_data
-        and now.weekday() < 5
+        and today_is_open
         and (now.hour, now.minute) >= (after_close_hour, after_close_minute)
         and today_iso not in seen_dates
         and not (DATA_DIR / f"{today_iso}.json").exists()
@@ -1234,7 +1262,23 @@ def create_app(
         note_txt = note_path.read_text(encoding="utf-8") if note_path.exists() else ""
         portfolio_summary = compute_portfolio_summary((data_obj or {}).get("watchlist") or [])
         intraday_t0 = load_intraday_t0_bridge(date_iso, db_path=INTRADAY_DB_PATH, days=30)
-        ai_backtest = compute_ai_prediction_backtest(date_iso, DATA_DIR, lookback_days=30)
+        bt_key = (str(DATA_DIR), date_iso)
+        bt_files = (
+            [p for p in sorted(DATA_DIR.glob("????-??-??.json")) if p.stem <= date_iso][-50:]
+            + [p for p in sorted(DATA_DIR.glob("????-??-??_analysis.json")) if p.stem[:10] <= date_iso][-50:]
+            if DATA_DIR.exists()
+            else []
+        )
+        bt_sig = _files_sig(bt_files) + (_file_sig(CACHE_DIR / "trade_cal.json"),)
+        with _SERVER_CACHE_LOCK:
+            cached_bt = _AI_BACKTEST_CACHE.get(bt_key)
+            ai_backtest = copy.deepcopy(cached_bt[1]) if (cached_bt and cached_bt[0] == bt_sig) else None
+        if ai_backtest is None:
+            ai_backtest = compute_ai_prediction_backtest(date_iso, DATA_DIR, lookback_days=30)
+            with _SERVER_CACHE_LOCK:
+                if len(_AI_BACKTEST_CACHE) >= 64:
+                    _AI_BACKTEST_CACHE.clear()
+                _AI_BACKTEST_CACHE[bt_key] = (bt_sig, copy.deepcopy(ai_backtest))
         return {
             "date_iso": date_iso,
             "has_data": data_obj is not None,
@@ -1258,14 +1302,38 @@ def create_app(
         if date_iso:
             anchor = _validate_date(date_iso)
         else:
-            files = sorted(DATA_DIR.glob("????-??-??.json")) if DATA_DIR.exists() else []
-            anchor = files[-1].stem if files else datetime.date.today().isoformat()
+            files = sorted(DATA_DIR.glob("????-??-??.json"), reverse=True) if DATA_DIR.exists() else []
+            anchor = ""
+            for fp in files:
+                d_obj = _read_json(fp)
+                if isinstance(d_obj, dict) and d_obj.get("is_trading_day") is not False:
+                    anchor = fp.stem
+                    break
+            if not anchor:
+                anchor = files[0].stem if files else datetime.date.today().isoformat()
+        if use_llm:
+            with _WEEKLY_AI_LOCK:
+                if anchor in _WEEKLY_AI_DATES:
+                    raise HTTPException(status_code=409, detail="该周期的 AI 周报提炼正在进行中，请等待完成")
+                _WEEKLY_AI_DATES.add(anchor)
+            try:
+                return build_weekly_review(
+                    anchor_date_iso=anchor,
+                    data_dir=DATA_DIR,
+                    notes_dir=NOTES_DIR,
+                    intraday_db_path=INTRADAY_DB_PATH,
+                    use_llm=True,
+                    provider_override=provider,
+                )
+            finally:
+                with _WEEKLY_AI_LOCK:
+                    _WEEKLY_AI_DATES.discard(anchor)
         return build_weekly_review(
             anchor_date_iso=anchor,
             data_dir=DATA_DIR,
             notes_dir=NOTES_DIR,
             intraday_db_path=INTRADAY_DB_PATH,
-            use_llm=use_llm,
+            use_llm=False,
             provider_override=provider,
         )
 
@@ -1613,7 +1681,7 @@ def create_app(
             job = JOBS.get(job_id)
             if not job:
                 raise HTTPException(status_code=404, detail="任务不存在")
-            return dict(job)
+            return copy.deepcopy(job)
 
     @app.get("/api/tasks/{job_id}/stream")
     async def stream_task(job_id: str):
@@ -1675,4 +1743,8 @@ if __name__ == "__main__":
                 time.sleep(0.5)
         print(json.dumps(res, ensure_ascii=False))
     else:
-        uvicorn.run(create_app(enable_auto_sync=True), host="127.0.0.1", port=8765)
+        try:
+            uvicorn.run(create_app(enable_auto_sync=True), host="127.0.0.1", port=8765)
+        finally:
+            auto_sync_mgr.stop()
+            intraday_mgr.shutdown_if_managed()

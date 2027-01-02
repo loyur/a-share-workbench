@@ -194,10 +194,12 @@ class DualChannelManager:
                         self.active_channel = provider.name
                     if full_key and ttl > 0:
                         now_mono = time.monotonic()
+                        self._cache.pop(full_key, None)
                         if len(self._cache) >= self._max_cache_entries:
                             self._cache = {k: v for k, v in self._cache.items() if v[1] > now_mono}
-                            if len(self._cache) >= self._max_cache_entries:
-                                self._cache.clear()
+                            while len(self._cache) >= self._max_cache_entries:
+                                oldest_key = next(iter(self._cache))
+                                self._cache.pop(oldest_key, None)
                         self._cache[full_key] = (
                             now_mono + ttl,
                             now_mono + ttl + safe_stale_ttl,

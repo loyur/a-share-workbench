@@ -18,6 +18,9 @@
     activeEventSource: null,
     reportAbort: null,
     reportReqSeq: 0,
+    weeklyMarkdown: "",
+    weeklyRange: "",
+    weeklyReqSeq: 0,
     charts: { turnover: null, sentiment: null, heatmap: null },
   };
 
@@ -62,7 +65,10 @@
     const { timeoutMs, ...fetchOpts } = opts;
     const headers = new Headers(fetchOpts.headers || {});
     if (LOCAL_TOKEN) headers.set("X-Local-Token", LOCAL_TOKEN);
-    const isLongAi = url.includes("/api/ai/review") || url.includes("/api/watchlist/ai-review");
+    const isLongAi =
+      url.includes("/api/ai/review") ||
+      url.includes("/api/watchlist/ai-review") ||
+      (url.includes("/api/review/weekly") && url.includes("use_llm=true"));
     const effectiveTimeout = timeoutMs !== undefined ? timeoutMs : (isLongAi ? 0 : 30000);
     let signal = fetchOpts.signal;
     if (effectiveTimeout > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
@@ -170,7 +176,10 @@
     }
     listEl.innerHTML = html.join("");
     listEl.querySelectorAll(".date-item").forEach((el) => {
-      el.onclick = () => loadReport(el.dataset.date);
+      el.onclick = () => loadReport(el.dataset.date).catch((e) => {
+        console.error(e);
+        toast("加载复盘失败：" + e.message);
+      });
     });
   }
 
@@ -202,6 +211,12 @@
   }
 
   async function loadReport(dateIso) {
+    if (state.noteDirty && state.currentDate && dateIso !== state.currentDate) {
+      if (!window.confirm(`当前 ${state.currentDate} 的复盘日记有未保存修改，确定放弃并切换到 ${dateIso} 吗？`)) {
+        return;
+      }
+    }
+    const preserveDirtyNote = Boolean(state.noteDirty && state.currentDate && dateIso === state.currentDate);
     if (state.reportAbort) state.reportAbort.abort();
     const ctrl = new AbortController();
     state.reportAbort = ctrl;
@@ -224,9 +239,11 @@
     state.currentReport = rep;
 
     $("noteDateLabel").textContent = dateIso;
-    $("noteEditor").value = rep.note || "";
-    state.noteDirty = false;
-    $("noteStatus").textContent = "已同步";
+    if (!preserveDirtyNote) {
+      $("noteEditor").value = rep.note || "";
+      state.noteDirty = false;
+      $("noteStatus").textContent = "已同步";
+    }
 
     if (!rep.has_data || rep.data?.is_trading_day === false) {
       $("dashboard").classList.add("hidden");
@@ -237,7 +254,12 @@
 
     $("emptyState").classList.add("hidden");
     $("dashboard").classList.remove("hidden");
-    renderDashboard(rep);
+    try {
+      renderDashboard(rep);
+    } catch (err) {
+      console.error(err);
+      toast("页面渲染异常：" + err.message);
+    }
   }
 
   function renderDashboard(rep) {
@@ -443,7 +465,7 @@
       return `<b class="${cls}">${n >= 0 ? "+" : "-"}${txt.replace("-", "")}</b>`;
     };
     const pBar = $("portfolioSummaryBar");
-    const ps = report.portfolio_summary || null;
+    const ps = rep.portfolio_summary || null;
     if (pBar) {
       if (ps && ps.stock_count > 0) {
         const items = [
@@ -481,7 +503,7 @@
             w.ma_alignment ? `<span>均线 <b>${esc(w.ma_alignment)}</b></span>` : "",
             w.lhb ? `<span class="up-text"><b>龙虎榜</b></span>` : "",
           ].filter(Boolean).join("");
-          const alertBox = w.alert_message ? `<div class="${w.alert_status.includes("stop_loss") ? "float-warn" : "alert-tp"}">预警：${esc(w.alert_message)}</div>` : "";
+          const alertBox = w.alert_message ? `<div class="${(w.alert_status || "").includes("stop_loss") ? "float-warn" : "alert-tp"}">预警：${esc(w.alert_message)}</div>` : "";
           let floatBox = (w.upcoming_floats || []).length
             ? `<div class="float-warn">解禁提醒：${esc(w.upcoming_floats[0].float_date)} 占比 ${fmtNum(w.upcoming_floats[0].float_ratio_pct)}%</div>`
             : `<div class="float-ok">排雷扫描：未来 60 天无限售股解禁</div>`;
@@ -541,7 +563,7 @@
     // Section 7
     $("prevReviewBox").innerHTML = ana.prev_prediction_review ? `<div class="note-box"><strong>前日预判复盘：</strong>${esc(ana.prev_prediction_review)}</div>` : "";
 
-    const t0 = report.intraday_t0 || null;
+    const t0 = rep.intraday_t0 || null;
     const t0Box = $("intradayT0ReviewBox");
     if (t0Box) {
       if (t0 && t0.available) {
@@ -561,7 +583,7 @@
       }
     }
 
-    const abt = report.ai_backtest || null;
+    const abt = rep.ai_backtest || null;
     const abtBox = $("aiBacktestBox");
     if (abtBox) {
       const wlBt = (abt && abt.watchlist_ai) || {};
@@ -594,7 +616,7 @@
     document.querySelectorAll(".btn-jump-intraday").forEach((btn) => {
       btn.onclick = () => {
         if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ type: "open-intraday-stock", code: btn.dataset.code, name: btn.dataset.name || "" }, "*");
+          window.parent.postMessage({ type: "open-intraday-stock", code: btn.dataset.code, name: btn.dataset.name || "" }, window.location.origin);
         } else {
           toast("请从「A股全天候工作台」主窗口打开以联动盘中分时");
         }
@@ -750,26 +772,37 @@
   async function runGlobalSearch(q) {
     const kw = q.trim();
     if (!kw) return;
-    const res = await api(`/api/search?q=${encodeURIComponent(kw)}`);
-    $("searchModalTitle").textContent = `检索：“${kw}”（${res.results.length} 条）`;
-    $("searchResultsList").innerHTML = res.results.length
-      ? res.results.map((r) => `<div class="search-item" data-date="${esc(r.date)}"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><strong>${esc(r.date)} · ${esc(r.title)}</strong><span class="badge badge-blue">${esc(r.source)}</span></div><div class="muted-xs">${esc(r.snippet)}</div></div>`).join("")
-      : `<div class="muted-xs">未找到匹配记录。</div>`;
-    $("searchResultsList").querySelectorAll(".search-item").forEach((el) => {
-      el.onclick = () => {
-        $("modalSearch").classList.add("hidden");
-        loadReport(el.dataset.date);
-      };
-    });
-    $("modalSearch").classList.remove("hidden");
+    try {
+      const res = await api(`/api/search?q=${encodeURIComponent(kw)}`);
+      $("searchModalTitle").textContent = `检索：“${kw}”（${res.results.length} 条）`;
+      $("searchResultsList").innerHTML = res.results.length
+        ? res.results.map((r) => `<div class="search-item" data-date="${esc(r.date)}"><div style="display:flex;justify-content:space-between;margin-bottom:4px;"><strong>${esc(r.date)} · ${esc(r.title)}</strong><span class="badge badge-blue">${esc(r.source)}</span></div><div class="muted-xs">${esc(r.snippet)}</div></div>`).join("")
+        : `<div class="muted-xs">未找到匹配记录。</div>`;
+      $("searchResultsList").querySelectorAll(".search-item").forEach((el) => {
+        el.onclick = () => {
+          $("modalSearch").classList.add("hidden");
+          loadReport(el.dataset.date).catch((e) => {
+            console.error(e);
+            toast("加载复盘失败：" + e.message);
+          });
+        };
+      });
+      $("modalSearch").classList.remove("hidden");
+    } catch (e) {
+      toast("检索失败：" + e.message);
+    }
   }
 
   // Watchlist Modal
   async function openWatchlistModal() {
-    const res = await api("/api/watchlist");
-    state.wlDraft = (res.items || []).map((x) => ({ ...x }));
-    renderWlTable();
-    $("modalWatchlist").classList.remove("hidden");
+    try {
+      const res = await api("/api/watchlist");
+      state.wlDraft = (res.items || []).map((x) => ({ ...x }));
+      renderWlTable();
+      $("modalWatchlist").classList.remove("hidden");
+    } catch (e) {
+      toast("加载自选股失败：" + e.message);
+    }
   }
 
   function renderWlTable() {
@@ -837,18 +870,22 @@
   }
 
   async function saveWatchlist() {
-    await api("/api/watchlist", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ items: state.wlDraft }),
-    });
-    $("modalWatchlist").classList.add("hidden");
-    toast("已保存到 watchlist.md");
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ type: "watchlist-updated" }, "*");
-    }
-    if ($("chkRefreshAfterWl").checked && state.currentDate) {
-      openTasksModal(state.currentDate, true);
+    try {
+      await api("/api/watchlist", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: state.wlDraft }),
+      });
+      $("modalWatchlist").classList.add("hidden");
+      toast("已保存到 watchlist.md");
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "watchlist-updated" }, window.location.origin);
+      }
+      if ($("chkRefreshAfterWl").checked && state.currentDate) {
+        openTasksModal(state.currentDate, true);
+      }
+    } catch (e) {
+      toast("保存自选股失败：" + e.message);
     }
   }
 
@@ -1090,15 +1127,19 @@
     if (gk) payload.gemini_api_key = gk;
     if (ok) payload.openai_api_key = ok;
 
-    const st = await api("/api/ai/config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    state.aiStatus = st;
-    if ($("wlAiEngineBadge")) $("wlAiEngineBadge").textContent = `AI: ${st.active_engine || "未知"}`;
-    $("modalAiConfig").classList.add("hidden");
-    toast(`AI 引擎配置已保存（当前：${st.active_engine}）`);
+    try {
+      const st = await api("/api/ai/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      state.aiStatus = st;
+      if ($("wlAiEngineBadge")) $("wlAiEngineBadge").textContent = `AI: ${st.active_engine || "未知"}`;
+      $("modalAiConfig").classList.add("hidden");
+      toast(`AI 引擎配置已保存（当前：${st.active_engine}）`);
+    } catch (e) {
+      toast("保存 AI 配置失败：" + e.message);
+    }
   }
 
   // Auto Sync Polling
@@ -1167,15 +1208,20 @@
   async function saveCurrentNote() {
     if (!state.currentDate) return;
     $("noteStatus").textContent = "保存中...";
-    await api(`/api/notes/${state.currentDate}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content: $("noteEditor").value }),
-    });
-    state.noteDirty = false;
-    $("noteStatus").textContent = `已保存 (${new Date().toLocaleTimeString()})`;
-    toast("复盘日记已保存");
-    loadDates(false);
+    try {
+      await api(`/api/notes/${state.currentDate}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: $("noteEditor").value }),
+      });
+      state.noteDirty = false;
+      $("noteStatus").textContent = `已保存 (${new Date().toLocaleTimeString()})`;
+      toast("复盘日记已保存");
+      loadDates(false);
+    } catch (e) {
+      $("noteStatus").textContent = "保存失败";
+      toast("保存日记失败：" + e.message);
+    }
   }
 
   function bindEvents() {
@@ -1244,23 +1290,44 @@
       $("noteStatus").textContent = "未保存";
     };
     const _openWeekly = async (useLlm = false) => {
+      const seq = ++state.weeklyReqSeq;
+      const aiBtn = $("btnRunWeeklyAi");
+      state.weeklyMarkdown = "";
+      state.weeklyRange = "";
       $("modalWeekly").classList.remove("hidden");
       $("weeklySummaryBody").innerHTML = useLlm ? "正在调用 AI 提炼本周复盘总结..." : "正在汇总本周复盘数据...";
       $("weeklyMarkdownPre").classList.add("hidden");
+      if (aiBtn) {
+        aiBtn.disabled = true;
+        aiBtn.textContent = useLlm ? "AI 提炼中..." : "✨ AI 提炼周报";
+      }
       try {
         const dParam = state.currentDate ? `&date_iso=${encodeURIComponent(state.currentDate)}` : "";
-        const res = await apiFetch(`/api/review/weekly?use_llm=${useLlm ? "true" : "false"}${dParam}`);
-        const w = await res.json();
-        if (!res.ok) throw new Error(w.detail || "周复盘生成失败");
+        const w = await api(
+          `/api/review/weekly?use_llm=${useLlm ? "true" : "false"}${dParam}`,
+          useLlm ? { timeoutMs: 0 } : {}
+        );
+        if (seq !== state.weeklyReqSeq) return;
         state.weeklyMarkdown = w.markdown || "";
+        state.weeklyRange = (w.week_start && w.week_end) ? `${w.week_start}_${w.week_end}` : (state.currentDate || "latest");
         $("weeklyModalTitle").textContent = `周度复盘总结（${w.week_start} ~ ${w.week_end}）`;
         $("weeklyEngineLabel").textContent = w.ai_engine ? `AI: ${w.ai_engine}` : "纯数据汇总";
-        const aiBlock = w.ai_summary ? `<div class="note-box"><strong>AI 周度总结：</strong>${esc(w.ai_summary)}</div>` : "";
+        const aiBlock = w.ai_summary
+          ? `<div class="note-box"><strong>AI 周度总结：</strong>${esc(w.ai_summary)}</div>`
+          : (w.ai_error
+            ? `<div class="float-warn">AI 提炼未完成：${esc(w.ai_error)}（已展示纯数据汇总）</div>`
+            : "");
         $("weeklySummaryBody").innerHTML = `${aiBlock}<div class="callout">${esc(w.rule_summary || "")}</div>`;
         $("weeklyMarkdownPre").textContent = state.weeklyMarkdown;
         $("weeklyMarkdownPre").classList.remove("hidden");
       } catch (err) {
+        if (seq !== state.weeklyReqSeq) return;
         $("weeklySummaryBody").innerHTML = `<div class="float-warn">加载失败：${esc(err.message)}</div>`;
+      } finally {
+        if (seq === state.weeklyReqSeq && aiBtn) {
+          aiBtn.disabled = false;
+          aiBtn.textContent = "✨ AI 提炼周报";
+        }
       }
     };
     if ($("btnOpenWeekly")) $("btnOpenWeekly").onclick = () => _openWeekly(false);
@@ -1282,7 +1349,7 @@
         const blob = new Blob([state.weeklyMarkdown], { type: "text/markdown;charset=utf-8;" });
         const a = document.createElement("a");
         a.href = URL.createObjectURL(blob);
-        a.download = `周复盘_${state.currentDate || "latest"}.md`;
+        a.download = `周复盘_${state.weeklyRange || state.currentDate || "latest"}.md`;
         a.click();
         URL.revokeObjectURL(a.href);
         toast("已导出周度复盘 Markdown");
@@ -1333,7 +1400,10 @@
 
     initWlAutocomplete();
     window.appSelectDate = (dateIso) => {
-      if (dateIso) loadReport(dateIso);
+      if (dateIso) loadReport(dateIso).catch((e) => {
+        console.error(e);
+        toast("加载复盘失败：" + e.message);
+      });
     };
 
     window.addEventListener("message", async (e) => {
@@ -1342,7 +1412,10 @@
       if (msg.type === "set-theme" && msg.theme) {
         applyTheme(msg.theme);
       } else if (msg.type === "select-date" && msg.date) {
-        loadReport(msg.date);
+        loadReport(msg.date).catch((err) => {
+          console.error(err);
+          toast("加载复盘失败：" + err.message);
+        });
       } else if (msg.type === "reload-note" && msg.date && msg.date === state.currentDate) {
         try {
           const res = await api(`/api/notes/${msg.date}`);

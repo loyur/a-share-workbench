@@ -410,7 +410,8 @@ def _generate_rule_full_analysis(date_iso: str, data_obj: dict[str, Any], now_st
         ma20 = x.get("ma20")
         if close is not None and ma20 is not None:
             stance = "多头偏强" if close >= ma20 and (pct or 0) >= 0 else ("回踩整固" if close >= ma20 else "偏弱筑底")
-            cmt = f"收报 {close} 点（{pct:+.2f}%），MA5={ma5} / MA20={ma20}，短期围绕 MA20 观察量价支撑与突破情况。"
+            pct_txt = f"{float(pct):+.2f}%" if pct is not None else "-"
+            cmt = f"收报 {close} 点（{pct_txt}），MA5={ma5} / MA20={ma20}，短期围绕 MA20 观察量价支撑与突破情况。"
         else:
             stance = "震荡观察"
             cmt = "暂无完整指数均线数据，继续跟踪量能变化。"
@@ -563,6 +564,19 @@ def _normalize_full_analysis(
     themes = [x for x in (obj.get("monthly_top3_themes") or []) if isinstance(x, dict) and x.get("name")] or fallback["monthly_top3_themes"]
     events = [str(x).strip() for x in (obj.get("tomorrow_events") or []) if str(x).strip()] or fallback["tomorrow_events"]
 
+    core_keys = (
+        "market_headline",
+        "sentiment_phase",
+        "prev_prediction_review",
+        "major_news",
+        "index_forecasts",
+        "monthly_top3_themes",
+        "potential_stocks",
+        "watchlist_comments",
+        "tomorrow_events",
+    )
+    has_recognized_content = any(bool(obj.get(k)) for k in core_keys)
+
     return {
         "market_headline": str(obj.get("market_headline") or "").strip() or fallback["market_headline"],
         "sentiment_phase": str(obj.get("sentiment_phase") or "").strip() or fallback["sentiment_phase"],
@@ -573,7 +587,7 @@ def _normalize_full_analysis(
         "potential_stocks": norm_picks[:5],
         "watchlist_comments": norm_wc,
         "tomorrow_events": events,
-        "ai_engine": engine_label if obj else fallback["ai_engine"],
+        "ai_engine": engine_label if has_recognized_content else fallback["ai_engine"],
         "ai_updated_at": now_str,
     }
 

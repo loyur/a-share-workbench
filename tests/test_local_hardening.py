@@ -420,6 +420,53 @@ class RenderLatestReportTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual({r["already_running"] for r in results}, {False, True})
 
+    def test_ensure_started_timeout_terminates_orphan_process(self) -> None:
+        mgr = server.IntradayProcessManager()
+        terminated = {"called": False}
+
+        class _StuckProc:
+            def __init__(self) -> None:
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                terminated["called"] = True
+                self.returncode = -15
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        mono_vals = iter([0.0, 0.5, 16.0])
+        with mock.patch.object(mgr, "is_available", return_value=True), \
+             mock.patch.object(mgr, "is_online", return_value=False), \
+             mock.patch.object(mgr, "_pick_port", return_value=8787), \
+             mock.patch.object(server.subprocess, "Popen", return_value=_StuckProc()), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: next(mono_vals, 20.0)), \
+             mock.patch.object(server.time, "sleep"):
+            with self.assertRaises(RuntimeError):
+                mgr.ensure_started()
+
+        self.assertTrue(terminated["called"])
+        self.assertIsNone(mgr._proc)
+        self.assertFalse(mgr._managed)
+
+    def test_weekly_review_llm_concurrency_guard(self) -> None:
+        app = server.create_app(api_token="tok-weekly")
+        client = TestClient(app)
+        with server._WEEKLY_AI_LOCK:
+            server._WEEKLY_AI_DATES.add("2026-12-25")
+        try:
+            res = client.get(
+                "/api/review/weekly?date_iso=2026-12-25&use_llm=true",
+                headers={"X-Local-Token": "tok-weekly"},
+            )
+            self.assertEqual(res.status_code, 409)
+        finally:
+            with server._WEEKLY_AI_LOCK:
+                server._WEEKLY_AI_DATES.discard("2026-12-25")
+
 
 if __name__ == "__main__":
     unittest.main()

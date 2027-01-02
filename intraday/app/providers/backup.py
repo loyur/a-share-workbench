@@ -153,11 +153,8 @@ class TencentProvider(BaseMarketProvider):
         body = raw.split('="', 1)[1].rstrip('";')
         if not body or body == "N":
             return []
-        # Decode \uXXXX unicode escapes safely
-        try:
-            body = body.encode("utf-8").decode("unicode_escape")
-        except Exception:
-            pass
+        # Decode only \uXXXX escapes without corrupting already-decoded UTF-8 Chinese
+        body = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), body)
         results: List[Dict[str, str]] = []
         seen = set()
         for entry in body.split("^"):
@@ -341,6 +338,10 @@ class TencentProvider(BaseMarketProvider):
         if total_pages == 0:
             return {"code": norm["code"], "pre_close": 0.0, "has_ticks": False, "source": "tencent", "ticks": []}
 
+        if date_str != "today":
+            stale_keys = [k for k in self._tick_page_cache if not k.startswith(f"{date_str}:")]
+            for k in stale_keys:
+                self._tick_page_cache.pop(k, None)
         cache_key = f"{date_str}:{sym}"
         if cache_key not in self._tick_page_cache:
             if len(self._tick_page_cache) >= 12:
@@ -353,7 +354,8 @@ class TencentProvider(BaseMarketProvider):
         last_page_idx = total_pages - 1
         pages_to_fetch = [p for p in range(total_pages) if p not in page_cache or p == last_page_idx]
         # Cap initial fetch to last N pages to avoid burst pulsing on ultra-liquid caps
-        if len(pages_to_fetch) > self.tick_max_init_pages:
+        truncated = len(pages_to_fetch) > self.tick_max_init_pages
+        if truncated:
             pages_to_fetch = pages_to_fetch[-self.tick_max_init_pages:]
 
         sem = asyncio.Semaphore(self.tick_concurrency)
@@ -384,6 +386,7 @@ class TencentProvider(BaseMarketProvider):
             "pre_close": 0.0,
             "has_ticks": len(all_ticks) > 0,
             "source": "tencent",
+            "truncated": truncated,
             "ticks": all_ticks,
         }
 

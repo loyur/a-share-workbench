@@ -660,7 +660,9 @@ def _generate_rule_comment(stock: dict[str, Any], market_ctx: dict[str, Any], no
         tech_bits.append(f"当日主力{dir_txt} {abs(mf_wan):.1f} 万元{ratio_txt}{mf5_txt}")
     if lhb:
         rs = "、".join((lhb.get("reasons") or [])[:2])
-        tech_bits.append(f"登上龙虎榜（净买入 {lhb.get('net_buy_wan', 0):+.1f} 万元{('，' + rs) if rs else ''}）")
+        nb = _to_float_or_none(lhb.get("net_buy_wan"))
+        nb_part = f"净买入 {nb:+.1f} 万元" if nb is not None else "净买入待更新"
+        tech_bits.append(f"登上龙虎榜（{nb_part}{('，' + rs) if rs else ''}）")
     technical_analysis = "，".join(tech_bits) + "。"
 
     trend_prob, trend_note = _calc_rule_trend_prob(stock, market_ctx, support, resistance)
@@ -883,7 +885,7 @@ def generate_watchlist_comments(
         "ok": True,
         "date_iso": date_iso,
         "engine": used_engine,
-        "fallback_reason": "；".join(fallback_reasons) if (fallback_reasons and used_engine.startswith("内置")) else None,
+        "fallback_reason": "；".join(fallback_reasons) if fallback_reasons else None,
         "count": len(new_comments),
         "watchlist_comments": new_comments,
     }

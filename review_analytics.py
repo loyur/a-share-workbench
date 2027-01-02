@@ -16,8 +16,34 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from common import DATA_DIR as DEFAULT_DATA_DIR, INTRADAY_DIR, _load_trade_cal_cached
+
 BASE_DIR = Path(__file__).resolve().parent
-INTRADAY_DB_PATH = BASE_DIR / "intraday" / "data" / "laya_experience.db"
+INTRADAY_DB_PATH = INTRADAY_DIR / "data" / "laya_experience.db"
+
+
+def _load_open_calendar_dates(data_dir: Path) -> List[str]:
+    """Load ascending open trading dates (YYYY-MM-DD) from trade_cal.json if available."""
+    cal_obj: Optional[Dict[str, Any]] = None
+    local_cal = data_dir.parent / "cache" / "trade_cal.json"
+    if local_cal.exists():
+        cal_obj = _read_json_safe(local_cal)
+    else:
+        try:
+            if data_dir.resolve() == DEFAULT_DATA_DIR.resolve():
+                cal_obj = _load_trade_cal_cached()
+        except Exception:
+            cal_obj = None
+    if not isinstance(cal_obj, dict) or not isinstance(cal_obj.get("rows"), list):
+        return []
+    out = []
+    for r in cal_obj["rows"]:
+        if not isinstance(r, dict):
+            continue
+        d = str(r.get("cal_date") or "")
+        if len(d) == 8 and str(r.get("is_open", 0)) == "1":
+            out.append(f"{d[:4]}-{d[4:6]}-{d[6:8]}")
+    return sorted(set(out))
 
 
 def _read_json_safe(path: Path) -> Optional[Dict[str, Any]]:
@@ -137,6 +163,13 @@ def _aggregate_t0_rows(rows: List[Dict[str, Any]], days: int = 30) -> Dict[str, 
     }
 
 
+def _connect_sqlite_ro(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
 def load_intraday_t0_bridge(
     date_iso: str,
     db_path: Optional[Path] = None,
@@ -158,8 +191,7 @@ def load_intraday_t0_bridge(
     since_iso = (anchor_dt - datetime.timedelta(days=days)).isoformat()
 
     try:
-        with closing(sqlite3.connect(str(path), timeout=5.0)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(_connect_sqlite_ro(path)) as conn:
             tbl = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='t0_daily_signals'"
             ).fetchone()
@@ -334,23 +366,48 @@ def compute_ai_prediction_backtest(
         return {"lookback_days": lookback_days, "sample_dates": 0, "watchlist_ai": {}, "potential_picks": {}}
 
     all_files = sorted(data_dir.glob("????-??-??.json"))
-    valid_dates = [p.stem for p in all_files if p.stem <= date_iso]
-    if not valid_dates:
+    candidate_files = [p for p in all_files if p.stem <= date_iso]
+    if not candidate_files:
         return {"lookback_days": lookback_days, "sample_dates": 0, "watchlist_ai": {}, "potential_picks": {}}
 
-    window_dates = valid_dates[-(lookback_days + 6) :]
+    trading_dates: List[str] = []
+    data_cache: Dict[str, Dict[str, Any]] = {}
+    for p in candidate_files[-(lookback_days + 20) :]:
+        d_obj = _read_json_safe(p)
+        if not isinstance(d_obj, dict) or d_obj.get("is_trading_day") is False:
+            continue
+        trading_dates.append(p.stem)
+        data_cache[p.stem] = d_obj
+    if not trading_dates:
+        return {"lookback_days": lookback_days, "sample_dates": 0, "watchlist_ai": {}, "potential_picks": {}}
+
+    window_dates = trading_dates[-(lookback_days + 5) :]
+    eval_dates = set(trading_dates[-lookback_days:])
     close_map: Dict[str, Dict[str, float]] = {}
     low_map: Dict[str, Dict[str, float]] = {}
     ana_map: Dict[str, Dict[str, Any]] = {}
 
     for d in window_dates:
-        d_obj = _read_json_safe(data_dir / f"{d}.json") or {}
+        d_obj = data_cache.get(d) or {}
         cm, lm = _collect_day_prices(d_obj)
         close_map[d] = cm
         low_map[d] = lm
         a_obj = _read_json_safe(data_dir / f"{d}_analysis.json")
         if a_obj:
             ana_map[d] = a_obj
+
+    open_cal = _load_open_calendar_dates(data_dir)
+    cal_idx_map = {d: idx for idx, d in enumerate(open_cal)} if (open_cal and open_cal[-1] >= date_iso) else {}
+
+    def _future_trading_date(base_idx: int, base_d: str, step: int) -> Optional[str]:
+        if cal_idx_map and base_d in cal_idx_map:
+            target_idx = cal_idx_map[base_d] + step
+            if 0 <= target_idx < len(open_cal):
+                return open_cal[target_idx]
+            return None
+        if base_idx + step < len(window_dates):
+            return window_dates[base_idx + step]
+        return None
 
     horizons = (1, 3, 5)
     wl_stats: Dict[int, List[Dict[str, Any]]] = {h: [] for h in horizons}
@@ -359,6 +416,8 @@ def compute_ai_prediction_backtest(
     sup_holds = 0
 
     for i, d in enumerate(window_dates):
+        if d not in eval_dates:
+            continue
         ana = ana_map.get(d)
         if not ana:
             continue
@@ -377,17 +436,21 @@ def compute_ai_prediction_backtest(
             p_dn = _to_float(tp.get("down")) or 0.0
 
             for h in horizons:
-                if i + h < len(window_dates):
-                    fut_d = window_dates[i + h]
+                fut_d = _future_trading_date(i, d, h)
+                if fut_d:
                     fut_c = close_map.get(fut_d, {}).get(sym)
                     if fut_c is not None and fut_c > 0:
                         ret_pct = (fut_c / entry - 1.0) * 100.0
                         wl_stats[h].append({"ret": ret_pct, "p_up": p_up, "p_dn": p_dn})
 
             sup = _to_float(wc.get("support_level"))
-            if sup and sup > 0 and i + 3 < len(window_dates):
-                lows_window = [low_map.get(window_dates[i + k], {}).get(sym) for k in (1, 2, 3)]
-                lows_valid = [lv for lv in lows_window if lv is not None and lv > 0]
+            if sup and sup > 0:
+                fut_ds = [_future_trading_date(i, d, k) for k in (1, 2, 3)]
+                lows_valid = [
+                    lv
+                    for fd in fut_ds
+                    if fd and (lv := low_map.get(fd, {}).get(sym)) is not None and lv > 0
+                ]
                 if lows_valid:
                     sup_checks += 1
                     if min(lows_valid) >= sup * 0.99:
@@ -402,8 +465,9 @@ def compute_ai_prediction_backtest(
             if not sym or not entry or entry <= 0:
                 continue
             for h in horizons:
-                if i + h < len(window_dates):
-                    fut_c = close_map.get(window_dates[i + h], {}).get(sym)
+                fut_d = _future_trading_date(i, d, h)
+                if fut_d:
+                    fut_c = close_map.get(fut_d, {}).get(sym)
                     if fut_c is not None and fut_c > 0:
                         pk_stats[h].append((fut_c / entry - 1.0) * 100.0)
 
@@ -441,7 +505,7 @@ def compute_ai_prediction_backtest(
 
     return {
         "lookback_days": lookback_days,
-        "sample_dates": len(ana_map),
+        "sample_dates": sum(1 for d in eval_dates if d in ana_map),
         "watchlist_ai": wl_out,
         "potential_picks": pk_out,
     }
@@ -457,7 +521,16 @@ def build_weekly_review(
 ) -> Dict[str, Any]:
     """Aggregate Mon-Sun (or latest <=5 trading days) into a structured weekly review report."""
     all_files = sorted(data_dir.glob("????-??-??.json")) if data_dir.exists() else []
-    available_dates = [p.stem for p in all_files if p.stem <= anchor_date_iso]
+    available_dates: List[str] = []
+    data_cache: Dict[str, Dict[str, Any]] = {}
+    for p in all_files:
+        if p.stem > anchor_date_iso:
+            continue
+        d_obj = _read_json_safe(p)
+        if not isinstance(d_obj, dict) or d_obj.get("is_trading_day") is False:
+            continue
+        available_dates.append(p.stem)
+        data_cache[p.stem] = d_obj
     try:
         anchor_dt = datetime.date.fromisoformat(anchor_date_iso)
     except ValueError:
@@ -480,7 +553,7 @@ def build_weekly_review(
     last_data: Dict[str, Any] = {}
 
     for d in week_dates:
-        d_obj = _read_json_safe(data_dir / f"{d}.json") or {}
+        d_obj = data_cache.get(d) or _read_json_safe(data_dir / f"{d}.json") or {}
         a_obj = _read_json_safe(data_dir / f"{d}_analysis.json") or {}
         last_data = d_obj
         mb = d_obj.get("market_breadth") or {}
@@ -514,7 +587,9 @@ def build_weekly_review(
                 continue
             sym = str(w.get("symbol") or "")
             if sym not in stock_first_close:
-                stock_first_close[sym] = {"close": float(w["close"]), "date": d}
+                pre_c = _to_float(w.get("pre_close"))
+                base_c = pre_c if (pre_c is not None and pre_c > 0) else float(w["close"])
+                stock_first_close[sym] = {"close": base_c, "date": d}
             stock_last_row[sym] = w
 
         np_path = notes_dir / f"{d}.md"
@@ -560,24 +635,25 @@ def build_weekly_review(
     portfolio_weekly.sort(key=lambda x: (x["week_ret_pct"] if x["week_ret_pct"] is not None else -999.0), reverse=True)
     portfolio_summary = compute_portfolio_summary(last_data.get("watchlist") or [])
 
-    t0_bridge = load_intraday_t0_bridge(week_end, db_path=intraday_db_path, days=10)
+    db_p = Path(intraday_db_path) if intraday_db_path is not None else INTRADAY_DB_PATH
     t0_week_rows: List[Dict[str, Any]] = []
-    if t0_bridge["available"] and week_dates:
-        # Query full week window directly
-        db_p = Path(intraday_db_path) if intraday_db_path is not None else INTRADAY_DB_PATH
+    if db_p.exists() and week_dates:
         try:
-            with closing(sqlite3.connect(str(db_p), timeout=5.0)) as conn:
-                conn.row_factory = sqlite3.Row
-                cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(t0_daily_signals)").fetchall()}
-                opt_cols = [
-                    c if c in cols else f"NULL AS {c}"
-                    for c in ("eval_status", "realized_ret_pct", "mfe_pct", "mae_pct", "barrier_outcome")
-                ]
-                sql = (
-                    f"SELECT trade_date, bar_time, code, name, action_type, price, {', '.join(opt_cols)} "
-                    f"FROM t0_daily_signals WHERE trade_date >= ? AND trade_date <= ?"
-                )
-                t0_week_rows = [dict(r) for r in conn.execute(sql, (week_start, week_end)).fetchall()]
+            with closing(_connect_sqlite_ro(db_p)) as conn:
+                tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='t0_daily_signals'"
+                ).fetchone()
+                if tbl:
+                    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(t0_daily_signals)").fetchall()}
+                    opt_cols = [
+                        c if c in cols else f"NULL AS {c}"
+                        for c in ("eval_status", "realized_ret_pct", "mfe_pct", "mae_pct", "barrier_outcome")
+                    ]
+                    sql = (
+                        f"SELECT trade_date, bar_time, code, name, action_type, price, {', '.join(opt_cols)} "
+                        f"FROM t0_daily_signals WHERE trade_date >= ? AND trade_date <= ?"
+                    )
+                    t0_week_rows = [dict(r) for r in conn.execute(sql, (week_start, week_end)).fetchall()]
         except Exception:
             t0_week_rows = []
     intraday_t0_weekly = _aggregate_t0_rows(t0_week_rows, days=len(week_dates) or 5)
@@ -648,22 +724,29 @@ def build_weekly_review(
 
     ai_summary = ""
     ai_engine = ""
-    if use_llm and week_dates:
-        try:
-            from watchlist_ai import call_configured_llm
+    ai_error = ""
+    if use_llm:
+        if not week_dates:
+            ai_error = "当前周期暂无交易数据，无法调用 AI 提炼"
+        else:
+            try:
+                from watchlist_ai import call_configured_llm
 
-            sys_p = (
-                "你是一位严谨的 A 股交易复盘教练。请基于提供的本周真实统计数据（只考核绝对收益，不要对比指数），"
-                "输出简洁 JSON：{\"summary\": \"150-260字周度复盘总结，含本周绝对收益归因、做得好的点、需要修正的纪律、下周观察重点\"}"
-            )
-            usr_p = "\n".join(md_lines)
-            parsed, eng, _ = call_configured_llm(sys_p, usr_p, provider_override=provider_override)
-            if isinstance(parsed, dict) and parsed.get("summary"):
-                ai_summary = str(parsed["summary"]).strip()
-                ai_engine = eng
-                md_lines.extend(["", "## 六、AI 周度总结", ai_summary])
-        except Exception:
-            ai_summary = ""
+                sys_p = (
+                    "你是一位严谨的 A 股交易复盘教练。请基于提供的本周真实统计数据（只考核绝对收益，不要对比指数），"
+                    "输出简洁 JSON：{\"summary\": \"150-260字周度复盘总结，含本周绝对收益归因、做得好的点、需要修正的纪律、下周观察重点\"}"
+                )
+                usr_p = "\n".join(md_lines)
+                parsed, eng, reason = call_configured_llm(sys_p, usr_p, provider_override=provider_override)
+                if isinstance(parsed, dict) and parsed.get("summary"):
+                    ai_summary = str(parsed["summary"]).strip()
+                    ai_engine = eng
+                    md_lines.extend(["", "## 六、AI 周度总结", ai_summary])
+                else:
+                    ai_error = reason or "AI 未返回有效总结内容（请检查 AI 模型配置）"
+            except Exception as exc:
+                ai_summary = ""
+                ai_error = str(exc)[:200]
 
     return {
         "week_start": week_start,
@@ -684,5 +767,6 @@ def build_weekly_review(
         "rule_summary": rule_summary,
         "ai_summary": ai_summary,
         "ai_engine": ai_engine,
+        "ai_error": ai_error,
         "markdown": "\n".join(md_lines),
     }

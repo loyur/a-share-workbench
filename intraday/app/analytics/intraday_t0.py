@@ -289,6 +289,8 @@ def analyze_5m_t0_signal(
         action = gbdt_block_action
     elif gbdt_applied:
         action = f"候选中({win_rate}%)"
+    elif gbdt_result:
+        action = "未入候选区"
     else:
         action = "暂无 >90% 信号"
 
@@ -333,6 +335,8 @@ def analyze_5m_t0_signal(
         reasons = [advice_text] + reasons[:3]
     elif gbdt_blocked:
         reasons = [gbdt_block_reason]
+    elif gbdt_result:
+        reasons = ["当前未进入 GBDT 候选极值区或未达共振条件，保持静默监控"]
     else:
         reasons = ["当前未触发胜率 >90% 的高抛/低吸信号，保持静默监控"]
 
@@ -345,6 +349,8 @@ def analyze_5m_t0_signal(
         "action": action,
         "action_type": action_type,  # "buy" | "sell" | "neutral"
         "win_rate": win_rate,
+        "signal_prob": gbdt_result.get("prob") if gbdt_applied else None,
+        "signal_mode": "gbdt" if gbdt_applied else "rule",
         "rule_score": rule_score,
         "rule_win_rate": rule_win_rate,
         "gbdt": gbdt_result,

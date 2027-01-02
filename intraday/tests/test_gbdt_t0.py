@@ -498,6 +498,60 @@ class GbdtT0Tests(unittest.TestCase):
         self.assertEqual(res_reload.status_code, 200)
         self.assertEqual(res_reload.json()["status"], "reloaded")
 
+    def test_gbdt_hot_reload_preserves_valid_model_and_notify_sends_token(self) -> None:
+        import os
+        import time
+        from scripts.train_gbdt_t0 import _notify_reload, _resolve_reload_token
+
+        model_dict = {
+            "version": 3,
+            "feature_names": list(FEATURE_NAMES),
+            "edges": [[] for _ in FEATURE_NAMES],
+            "trees": [{"v": 0.2}],
+            "init_score": 0.0,
+            "lr": 0.05,
+        }
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            mp = Path(tmp) / "gbdt_t0.json"
+            mp.write_text(json.dumps(model_dict), encoding="utf-8")
+            filt = GbdtT0Filter(model_path=mp, mtime_check_interval=0.0)
+            self.assertIsNotNone(filt.predict(_make_bars(35, drop_tail=True)))
+
+            # Write corrupt update with newer mtime -> auto reload keeps previous valid model
+            mp.write_text("{corrupt", encoding="utf-8")
+            future_ts = time.time() + 10.0
+            os.utime(mp, (future_ts, future_ts))
+            self.assertIsNotNone(filt.predict(_make_bars(35, drop_tail=True)))
+
+            # Explicit reload still clears & returns False
+            self.assertFalse(filt.reload())
+            self.assertIsNone(filt.predict(_make_bars(35, drop_tail=True)))
+
+        with mock.patch.dict(os.environ, {"ASHARE_LOCAL_TOKEN": "env-tok"}, clear=False):
+            self.assertEqual(_resolve_reload_token("cli-tok"), "cli-tok")
+            self.assertEqual(_resolve_reload_token(""), "env-tok")
+
+        class _Resp:
+            status_code = 200
+
+        with mock.patch("scripts.train_gbdt_t0.httpx.post", return_value=_Resp()) as mock_post:
+            self.assertTrue(_notify_reload("http://127.0.0.1:8787/api/t0/reload", "tok-abc"))
+        mock_post.assert_called_once_with(
+            "http://127.0.0.1:8787/api/t0/reload",
+            headers={"X-Local-Token": "tok-abc"},
+            timeout=5.0,
+        )
+
+    def test_analyze_5m_t0_signal_gbdt_neutral_text_and_mode_fields(self) -> None:
+        bars = _make_bars(35, fmt="csv", drop_tail=False)
+        neutral_gbdt = {"in_candidate": False, "side": "neutral", "prob": None, "passed": False}
+        sig = analyze_5m_t0_signal("300840", "酷特智能", bars, gbdt_result=neutral_gbdt)
+        self.assertEqual(sig["action"], "未入候选区")
+        self.assertEqual(sig["signal_mode"], "rule")
+        self.assertIsNone(sig["signal_prob"])
+        self.assertNotIn(">90%", sig["action"])
+        self.assertFalse(any(">90%" in r for r in sig["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

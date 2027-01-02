@@ -314,6 +314,34 @@ def ts_call_tracked(
         return []
 
 
+def _call_optional_ts(
+    token: str,
+    api_name: str,
+    params: dict | None = None,
+    fields: str = "",
+    quality: dict[str, Any] | None = None,
+    label: str = "",
+) -> tuple[list[dict[str, Any]], bool]:
+    """调用可选补充接口：权限不足或异常时不将整日 data_quality 降级为 degraded，并返回调用是否成功。"""
+    tag = label or api_name
+    try:
+        rows = ts_call(token, api_name, params, fields)
+        if quality is not None:
+            with _QUALITY_LOCK:
+                quality["endpoints"][tag] = {"ok": True, "rows": len(rows)}
+        return rows, True
+    except Exception as exc:
+        if quality is not None:
+            with _QUALITY_LOCK:
+                quality["endpoints"][tag] = {
+                    "ok": False,
+                    "rows": 0,
+                    "optional": True,
+                    "error": str(exc),
+                }
+        return [], False
+
+
 def is_noise_concept(name: str) -> bool:
     if not name:
         return True
@@ -808,7 +836,11 @@ def main():
         fut_dc = pool.submit(ts_call_tracked, token, "dc_index", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
         fut_ind = pool.submit(ts_call_tracked, token, "moneyflow_ind_ths", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
         fut_mf_dc = pool.submit(ts_call_tracked, token, "moneyflow_ind_dc", {"trade_date": today_str}, quality=quality, warn_if_empty=True)
-        fut_lhb = pool.submit(ts_call, token, "top_list", {"trade_date": today_str}, retries=1) if watchlist_entries else None
+        fut_lhb = (
+            pool.submit(_call_optional_ts, token, "top_list", {"trade_date": today_str}, "", quality, "top_list")
+            if watchlist_entries
+            else None
+        )
 
         stock_basic_rows = fut_basic.result()
         basic_by_tscode = {r["ts_code"]: r for r in stock_basic_rows}
@@ -835,7 +867,7 @@ def main():
         lhb_rows_raw: list[dict[str, Any]] = []
         if fut_lhb is not None:
             try:
-                lhb_rows_raw = fut_lhb.result()
+                lhb_rows_raw, _ = fut_lhb.result()
             except Exception:
                 lhb_rows_raw = []
 
@@ -922,7 +954,12 @@ def main():
 
     mtd_tracker: dict[str, dict[str, Any]] = {}
     for d in month_open_dates:
-        c_d = concepts_today if d == today_str else get_dc_index_day(token, d, memo=dc_memo)
+        try:
+            c_d = concepts_today if d == today_str else get_dc_index_day(token, d, memo=dc_memo)
+        except Exception as exc:
+            with _QUALITY_LOCK:
+                quality["warnings"].append(f"月度概念板块 {d} 拉取失败（{exc}），已跳过该日。")
+            continue
         top20_codes = {r["ts_code"] for r in c_d[:20]}
         for r in c_d:
             code = r["ts_code"]
@@ -1136,10 +1173,27 @@ def main():
             return {"input": item, "matched": False, "error": "未能匹配到 A 股上市股票，请检查名称或 6 位代码"}
 
         ts_code = matched["ts_code"]
-        s_rows = ts_call(token, "daily", {"ts_code": ts_code, "start_date": lookback_start, "end_date": today_str})
+        try:
+            s_rows = ts_call(token, "daily", {"ts_code": ts_code, "start_date": lookback_start, "end_date": today_str})
+        except Exception as exc:
+            return {
+                "input": item,
+                "matched": True,
+                "ts_code": ts_code,
+                "symbol": matched["symbol"],
+                "name": matched["name"],
+                "error": f"日线拉取失败: {exc}",
+            }
         s_rows.sort(key=lambda x: x["trade_date"])
         if not s_rows:
-            return {"input": item, "matched": True, "ts_code": ts_code, "name": matched["name"], "error": "近期无日线数据(可能停牌)"}
+            return {
+                "input": item,
+                "matched": True,
+                "ts_code": ts_code,
+                "symbol": matched["symbol"],
+                "name": matched["name"],
+                "error": "近期无日线数据(可能停牌)",
+            }
         cur = s_rows[-1]
         closes = [float(r["close"]) for r in s_rows]
         ma5 = sum(closes[-5:]) / min(len(closes), 5)
@@ -1156,22 +1210,24 @@ def main():
             closes[-1], entry["take_profit_price"], entry["stop_loss_price"]
         )
 
+        is_latest_day = today_str >= datetime.datetime.now().strftime("%Y%m%d")
         sf_cache_path = CACHE_DIR / "share_float" / f"{ts_code}.json"
-        sf_cached = None if args.force else _read_json(sf_cache_path)
+        sf_cached = None if (args.force or not is_latest_day) else _read_json(sf_cache_path)
         floats = (
             sf_cached.get("rows")
             if isinstance(sf_cached, dict) and sf_cached.get("cached_on") == today_str and isinstance(sf_cached.get("rows"), list)
             else None
         )
         if not isinstance(floats, list):
-            floats = ts_call_tracked(
+            floats, sf_ok = _call_optional_ts(
                 token,
                 "share_float",
                 {"ts_code": ts_code, "start_date": today_str, "end_date": float_end},
                 quality=quality,
                 label=f"share_float:{matched['symbol']}",
             )
-            _write_json(sf_cache_path, {"cached_on": today_str, "rows": floats})
+            if sf_ok and is_latest_day:
+                _write_json(sf_cache_path, {"cached_on": today_str, "rows": floats})
         upcoming_floats = [
             {
                 "float_date": f.get("float_date"),
@@ -1183,7 +1239,7 @@ def main():
 
         # Optional daily-cached shareholder reduction scan (last 45 days; skipped gracefully if no permission)
         hr_cache_path = CACHE_DIR / "holder_trade" / f"{ts_code}.json"
-        hr_cached = None if args.force else _read_json(hr_cache_path)
+        hr_cached = None if (args.force or not is_latest_day) else _read_json(hr_cache_path)
         hr_rows = (
             hr_cached.get("rows")
             if isinstance(hr_cached, dict) and hr_cached.get("cached_on") == today_str and isinstance(hr_cached.get("rows"), list)
@@ -1191,14 +1247,15 @@ def main():
         )
         if not isinstance(hr_rows, list):
             hr_start = (today_dt - datetime.timedelta(days=45)).strftime("%Y%m%d")
-            hr_rows = ts_call_tracked(
+            hr_rows, hr_ok = _call_optional_ts(
                 token,
                 "stk_holdertrade",
                 {"ts_code": ts_code, "start_date": hr_start, "end_date": today_str},
                 quality=quality,
                 label=f"stk_holdertrade:{matched['symbol']}",
             )
-            _write_json(hr_cache_path, {"cached_on": today_str, "rows": hr_rows})
+            if hr_ok and is_latest_day:
+                _write_json(hr_cache_path, {"cached_on": today_str, "rows": hr_rows})
         holder_reductions = []
         for hr in hr_rows:
             in_de = str(hr.get("in_de") or "").upper()
@@ -1216,7 +1273,7 @@ def main():
 
         # Optional daily-cached earnings forecast scan (last 90 days; skipped gracefully if no permission)
         fc_cache_path = CACHE_DIR / "forecast" / f"{ts_code}.json"
-        fc_cached = None if args.force else _read_json(fc_cache_path)
+        fc_cached = None if (args.force or not is_latest_day) else _read_json(fc_cache_path)
         fc_rows = (
             fc_cached.get("rows")
             if isinstance(fc_cached, dict) and fc_cached.get("cached_on") == today_str and isinstance(fc_cached.get("rows"), list)
@@ -1224,14 +1281,15 @@ def main():
         )
         if not isinstance(fc_rows, list):
             fc_start = (today_dt - datetime.timedelta(days=90)).strftime("%Y%m%d")
-            fc_rows = ts_call_tracked(
+            fc_rows, fc_ok = _call_optional_ts(
                 token,
                 "forecast",
                 {"ts_code": ts_code, "start_date": fc_start, "end_date": today_str},
                 quality=quality,
                 label=f"forecast:{matched['symbol']}",
             )
-            _write_json(fc_cache_path, {"cached_on": today_str, "rows": fc_rows})
+            if fc_ok and is_latest_day:
+                _write_json(fc_cache_path, {"cached_on": today_str, "rows": fc_rows})
         latest_forecast = None
         if fc_rows:
             fc_rows_sorted = sorted(fc_rows, key=lambda x: str(x.get("ann_date") or ""), reverse=True)

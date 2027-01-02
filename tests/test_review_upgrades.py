@@ -255,6 +255,200 @@ class ReviewUpgradesTests(unittest.TestCase):
             wk = r_wk.json()
             self.assertEqual(wk["week_end"], d)
             self.assertIn("markdown", wk)
+            self.assertIn("ai_error", wk)
+
+    def test_weekly_review_exposes_ai_error_on_fallback(self) -> None:
+        d = "2026-12-25"
+        d_obj = {
+            "is_trading_day": True,
+            "trade_date_iso": d,
+            "market_breadth": {"total_amount_yi": 10000.0, "up_count": 2500, "down_count": 2500},
+            "sentiment": {"limit_up_count": 40, "limit_down_count": 5, "seal_rate_pct": 78.0, "max_board_height": 3},
+            "watchlist": [],
+        }
+        (self.data_dir / f"{d}.json").write_text(json.dumps(d_obj, ensure_ascii=False), encoding="utf-8")
+
+        with mock.patch(
+            "watchlist_ai.call_configured_llm",
+            return_value=(None, "内置量化规则引擎（兜底）", "Gemini API Key 未配置"),
+        ):
+            wk = review_analytics.build_weekly_review(
+                d,
+                self.data_dir,
+                self.notes_dir,
+                intraday_db_path=self.db_path,
+                use_llm=True,
+            )
+
+        self.assertEqual(wk["ai_summary"], "")
+        self.assertIn("Gemini API Key 未配置", wk["ai_error"])
+        self.assertTrue(wk["rule_summary"])
+        self.assertIn("周度复盘总结", wk["markdown"])
+
+    def test_web_app_js_uses_api_helper_for_weekly_review(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        app_js = (root / "web" / "app.js").read_text(encoding="utf-8")
+        shell_html = (root / "web" / "shell.html").read_text(encoding="utf-8")
+        self.assertNotIn("apiFetch(", app_js)
+        self.assertNotIn("report.", app_js)
+        self.assertIn("await api(", app_js)
+        self.assertIn("/api/review/weekly", app_js)
+        self.assertNotIn("Laya", shell_html)
+
+    def test_render_report_handles_suspended_watchlist_and_non_trading_day(self) -> None:
+        import render_report
+
+        d_obj = {
+            "is_trading_day": True,
+            "trade_date_iso": "2026-12-25",
+            "trade_date_cn": "2026年12月25日",
+            "market_breadth": {"total_amount_yi": 10000.0, "up_count": 2500, "down_count": 2500, "median_pct_chg": 0.1},
+            "sentiment": {"limit_up_count": 30, "limit_down_count": 3, "seal_rate_pct": 75.0, "max_board_height": 3},
+            "watchlist": [
+                {"input": "停牌股", "matched": True, "ts_code": "000001.SZ", "symbol": "000001", "name": "停牌测试", "error": "近期无日线数据(可能停牌)"},
+                {
+                    "input": "预告股",
+                    "matched": True,
+                    "ts_code": "300840.SZ",
+                    "symbol": "300840",
+                    "name": "酷特智能",
+                    "industry": "服饰",
+                    "close": 20.0,
+                    "pct_chg": 1.0,
+                    "amount_yi": 2.0,
+                    "total_mv_yi": 50.0,
+                    "ma5": 19.5,
+                    "ma10": 19.2,
+                    "ma20": 19.0,
+                    "latest_forecast": {"ann_date": "20261224", "type": "预减", "p_change_min": None, "p_change_max": None, "is_negative": True},
+                },
+            ],
+        }
+        md = render_report.render_markdown(d_obj, {}, has_analysis=False)
+        html_out = render_report.render_html(d_obj, {}, has_analysis=False)
+        self.assertIn("停牌测试", md)
+        self.assertIn("近期无日线数据", md)
+        self.assertIn("停牌测试", html_out)
+        self.assertNotIn("None%", html_out)
+        self.assertIn("--~--", html_out)
+
+        # Non-trading day skipped by render_date
+        rest_d = "2026-12-26"
+        (self.data_dir / f"{rest_d}.json").write_text(
+            json.dumps({"is_trading_day": False, "trade_date_iso": rest_d}),
+            encoding="utf-8",
+        )
+        rep_dir = self.base / "reports"
+        with mock.patch.object(render_report, "DATA_DIR", self.data_dir), \
+             mock.patch.object(render_report, "REPORTS_DIR", rep_dir), \
+             mock.patch.object(render_report, "ARCHIVE_HTML_PATH", self.base / "archive.html"):
+            res = render_report.render_date(rest_d, rebuild_archive=True)
+            self.assertTrue(res.get("skipped"))
+            self.assertFalse((rep_dir / f"{rest_d}.html").exists())
+
+            # Archive index should not mark watchlist-only analysis as full AI review
+            d_trade = "2026-12-25"
+            rep_dir.mkdir(parents=True, exist_ok=True)
+            (rep_dir / f"{d_trade}.html").write_text("<html></html>", encoding="utf-8")
+            (self.data_dir / f"{d_trade}_analysis.json").write_text(
+                json.dumps({"watchlist_comments": [{"symbol": "300840"}]}),
+                encoding="utf-8",
+            )
+            render_report.rebuild_archive_index()
+            archive_html = (self.base / "archive.html").read_text(encoding="utf-8")
+            self.assertIn("纯数据", archive_html)
+
+    def test_weekly_review_skips_holidays_and_uses_pre_close(self) -> None:
+        # Monday with pre_close=10.0, close=11.0 => +10.0%
+        mon = "2026-12-21"
+        (self.data_dir / f"{mon}.json").write_text(
+            json.dumps({
+                "is_trading_day": True,
+                "trade_date_iso": mon,
+                "market_breadth": {"total_amount_yi": 9000.0},
+                "sentiment": {"seal_rate_pct": 80.0, "max_board_height": 4},
+                "watchlist": [{"matched": True, "symbol": "300840", "name": "酷特智能", "pre_close": 10.0, "close": 11.0, "pnl_pct": 10.0, "position": "50%"}],
+            }),
+            encoding="utf-8",
+        )
+        # Weekend placeholder must be ignored
+        (self.data_dir / "2026-12-26.json").write_text(
+            json.dumps({"is_trading_day": False, "trade_date_iso": "2026-12-26"}),
+            encoding="utf-8",
+        )
+        wk = review_analytics.build_weekly_review("2026-12-26", self.data_dir, self.notes_dir, intraday_db_path=self.db_path)
+        self.assertEqual(wk["dates"], [mon])
+        self.assertEqual(wk["portfolio_summary"]["stock_count"], 1)
+        self.assertAlmostEqual(wk["portfolio_weekly"][0]["week_ret_pct"], 10.0)
+
+        bt = review_analytics.compute_ai_prediction_backtest("2026-12-26", self.data_dir, lookback_days=30)
+        self.assertEqual(bt["sample_dates"], 0)
+
+    def test_sync_plan_respects_trade_cal_holiday_and_task_deepcopy(self) -> None:
+        import datetime as dt
+
+        fake_now = dt.datetime(2026, 10, 1, 17, 0, 0)  # Thursday, National Day holiday
+        fake_cal = {"rows": [{"cal_date": "20261001", "is_open": 0}]}
+        with mock.patch("server.datetime") as m_dt, \
+             mock.patch.object(server, "_load_trade_cal_cached", return_value=fake_cal), \
+             mock.patch.object(server, "check_data_integrity", return_value={"items": []}), \
+             mock.patch.object(server, "DATA_DIR", self.data_dir):
+            m_dt.datetime.now.return_value = fake_now
+            plan = server._build_sync_missing_plan(server.SyncMissingIn(), after_close_hour=16, after_close_minute=15)
+        self.assertEqual(plan, [])
+
+        with mock.patch.object(server, "DATA_DIR", self.data_dir), \
+             mock.patch.object(server, "NOTES_DIR", self.notes_dir), \
+             mock.patch.object(server, "INTRADAY_DB_PATH", self.db_path):
+            app = server.create_app(enable_auto_sync=False)
+            client = TestClient(app)
+            headers = {"X-Local-Token": app.state.api_token}
+            with server.JOBS_LOCK:
+                server.JOBS["test-deepcopy"] = {"status": "done", "logs": ["line1"], "progress": {"current": 1}}
+            try:
+                r = client.get("/api/tasks/test-deepcopy", headers=headers)
+                self.assertEqual(r.status_code, 200)
+                data = r.json()
+                self.assertEqual(data["logs"], ["line1"])
+            finally:
+                with server.JOBS_LOCK:
+                    server.JOBS.pop("test-deepcopy", None)
+
+    def test_optional_ts_and_null_safe_ai_fallbacks(self) -> None:
+        import ai_review
+        import fetch_data
+
+        quality = {"status": "ok", "endpoints": {}, "warnings": []}
+        with mock.patch.object(fetch_data, "ts_call", side_effect=RuntimeError("no permission")):
+            rows, ok = fetch_data._call_optional_ts("tok", "forecast", {}, quality=quality, label="forecast:300840")
+        self.assertEqual(rows, [])
+        self.assertFalse(ok)
+        self.assertEqual(quality["status"], "ok")
+        self.assertEqual(quality["warnings"], [])
+
+        # ai_review rule fallback with pct_chg=None
+        data_obj = {
+            "indices": [{"name": "上证指数", "close": 3300.0, "pct_chg": None, "ma5": 3290.0, "ma20": 3250.0}],
+            "market_breadth": {},
+            "sentiment": {},
+            "concepts_top10": [],
+            "concepts_mtd_top15": [],
+            "emotion_candidates": [],
+            "trend_candidates": [],
+        }
+        res_ai = ai_review._generate_rule_full_analysis("2026-12-25", data_obj, "2026-12-25 20:00:00")
+        self.assertTrue(res_ai["index_forecasts"])
+
+        # watchlist_ai rule fallback with lhb.net_buy_wan=None
+        stock = {
+            "symbol": "300840",
+            "name": "酷特智能",
+            "close": 20.0,
+            "pct_chg": 2.0,
+            "lhb": {"net_buy_wan": None, "reasons": ["日振幅值达到15%"]},
+        }
+        res_wl = watchlist_ai._generate_rule_comment(stock, {}, "2026-12-25 20:00:00")
+        self.assertIn("净买入待更新", res_wl["technical_analysis"])
 
 
 if __name__ == "__main__":

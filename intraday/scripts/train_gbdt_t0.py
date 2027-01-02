@@ -11,6 +11,7 @@ import bisect
 import csv
 import json
 import math
+import os
 import random
 import re
 import socket
@@ -1246,6 +1247,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--n-bins", type=int, default=16)
     parser.add_argument("--no-wf", action="store_true", help="Skip 3-fold expanding walk-forward CV")
     parser.add_argument("--reload-url", type=str, default="http://127.0.0.1:8787/api/t0/reload")
+    parser.add_argument("--token", type=str, default="", help="Optional X-Local-Token for hot-reload endpoint")
     parser.add_argument("--no-reload", action="store_true")
     parser.add_argument("--force-promote", action="store_true")
     return parser.parse_args(argv)
@@ -1292,6 +1294,38 @@ def _discover_symbols_for_training(
         else:
             print(f"[SKIP-SYMBOL] {code}: 仅 {len(bars_map)} 根 (< {args.min_bars_per_symbol})")
     return out
+
+
+def _resolve_reload_token(explicit_token: str = "") -> str:
+    tok = str(explicit_token or "").strip()
+    if tok:
+        return tok
+    env_tok = str(os.environ.get("ASHARE_LOCAL_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    state_path = ROOT.parent / ".desktop_server.json"
+    if state_path.exists():
+        try:
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(st, dict):
+                return str(st.get("token") or "").strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _notify_reload(reload_url: str, token: str = "") -> bool:
+    headers = {"X-Local-Token": token} if token else {}
+    try:
+        resp = httpx.post(reload_url, headers=headers, timeout=5.0)
+        if resp.status_code == 200:
+            print(f"[RELOADED] 已通知工作台热重载 GBDT 过滤模型: {reload_url}")
+            return True
+        print(f"[WARN] 热重载通知返回 HTTP {resp.status_code}: {reload_url}")
+        return False
+    except Exception as exc:
+        print(f"[WARN] 热重载通知失败（服务可能未启动，将依赖 mtime 自动加载）: {exc}")
+        return False
 
 
 def _run_pipeline(args: argparse.Namespace) -> None:
@@ -1494,11 +1528,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
         atomic_write_json(model_path, candidate_model, trailing_newline=False)
         print(f"[PROMOTED] {gate_reason}，已写入 {model_path}！")
         if not args.no_reload and args.reload_url:
-            try:
-                httpx.post(args.reload_url, timeout=5.0)
-                print(f"[RELOADED] 已通知工作台热重载 GBDT 过滤模型: {args.reload_url}")
-            except Exception:
-                pass
+            _notify_reload(args.reload_url, _resolve_reload_token(getattr(args, "token", "")))
     else:
         print(f"[ROLLBACK] {gate_reason}，保留原有模型。")
 

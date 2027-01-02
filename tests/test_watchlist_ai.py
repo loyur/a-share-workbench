@@ -210,6 +210,18 @@ class WatchlistAiTests(unittest.TestCase):
         parsed = watchlist_ai._extract_json_payload(raw)
         self.assertEqual(parsed["watchlist_comments"][0]["symbol"], "600519")
 
+        noisy = '说明：{示例字段} 如下：{"ok": 1, "items": [1, 2]} 结束'
+        self.assertEqual(watchlist_ai._extract_json_payload(noisy), {"ok": 1, "items": [1, 2]})
+
+        import llm_client
+        url, _hdrs, _body, model = llm_client.build_gemini_request(
+            {"gemini_api_key": "k", "gemini_model": "models/gemini-2.5-flash?x=1"},
+            "sys",
+            "usr",
+        )
+        self.assertEqual(model, "gemini-2.5-flash?x=1")
+        self.assertIn("/v1beta/models/gemini-2.5-flash%3Fx%3D1:generateContent", url)
+
     def test_normalize_trend_prob(self) -> None:
         fb = {"up": 35, "sideways": 40, "down": 25}
         p1 = watchlist_ai.normalize_trend_prob({"up": 0.5, "sideways": 0.3, "down": 0.2}, fb)
